@@ -370,6 +370,22 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
     </div>
 
     <div class="panel">
+      <div class="ph"><h3>纳指 100 · QQQ 分档买入</h3><span class="aside" id="qAside">按 QQQ 从前高的回撤触发，和 VOO 的规则互不影响</span></div>
+      <div class="params">
+        <label>QQQ 弹药 <input type="number" id="qAmmo" class="wide"> 美元</label>
+        <label>QQQ 前高 <input type="number" id="qPeak" class="wide" step="0.01"></label>
+        <label><input type="checkbox" id="qNeedFear"> 第 1 档需恐慌确认（VIX ≥ 30 或恐惧贪婪 ≤ 25）</label>
+      </div>
+      <div id="qLadder"></div>
+      <div class="tablewrap"><div id="qRules"></div></div>
+      <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="ghost" id="qAddTier">＋ 加一档</button>
+        <button class="ghost" id="qResetCfg">恢复默认档位</button>
+      </div>
+      <div id="qAdvice" class="note" style="margin-top:14px"></div>
+    </div>
+
+    <div class="panel">
       <div class="ph"><h3>今天的结论</h3></div>
       <div id="advice" class="note">检查完成后显示。</div>
     </div>
@@ -471,6 +487,8 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
     <div class="body">
       <h4>美股</h4>
       数据来自 CNN 恐惧与贪婪指数接口（含标普 500 收盘价和 VIX），交易时段内会延迟更新，收盘后为当天最终值。回撤 = 标普 500 现价相对"标普前高"的跌幅（规则里可改，创新高时自动上调），不受一年窗口限制。VOO 和标普 500 的回撤几乎一致，VOO 触发价按"VOO 最高价 ×（1 − 回撤）"换算，现价也是估算，下单前以券商报价为准。默认档位只是示例，改完自动保存；"已执行"打勾后这一档不再提醒。定投资金不在这张表里。
+      <h4>QQQ</h4>
+      QQQ 价格用 CoinGecko 上的代币化 QQQ（Ondo 发行，1:1 由真实 QQQ 支持，读不到时改用 xStock 版）估算，和真实 QQQ 一般相差 1% 以内，休市时段可能偏差更大；只用来判断是否接近或触发档位，下单以券商报价为准。回撤 = QQQ 现价相对"QQQ 前高"的跌幅；前高默认 759.66 美元（2026-10-06 收盘），创新高时自动上调。QQQ 波动比 VOO 大得多（2000 年纳指 100 跌 83%、2008 年 53%、2022 年 35%），所以档位设得更深。第 1 档的恐慌确认和 VOO 共用 VIX 与 CNN 恐惧贪婪。
       <h4>比特币</h4>
       BTC 价格来自 CoinGecko（约 1 分钟更新），恐惧贪婪指数来自 Alternative.me（每天更新一次）。回撤 = 现价相对"本轮高点"的跌幅；本轮高点默认 126,198 美元（2025-10-06），创新高时自动上调。档位按跌幅设定，触发价 = 本轮高点 ×（1 − 跌幅）。默认档位只是示例，改完自动保存；"已执行"打勾后这一档不再提醒。
       <h4>被动收入</h4>
@@ -814,7 +832,118 @@ const Panic = (() => {
     }
   }
   renderAll();
-  return { run, rerenderHist: () => { if(last) renderHist(last); } };
+  return { run, rerenderHist: () => { if(last) renderHist(last); }, getLast: () => last, fearConfirmed };
+})();
+
+/* =====================================================================
+   QQQ 分档买入：CNBC 实时报价；第 1 档的恐慌确认沿用上面的 VIX / CNN 恐惧贪婪
+   ===================================================================== */
+const Qqq = (() => {
+  const DEFAULT_CFG = {
+    ammo: 0,           // QQQ 分档弹药总额（美元）
+    peak: 759.66, peakDate: '2026-10-06',   // QQQ 收盘前高
+    needFear: true,
+    tiers: [ {dd:30,pct:20,done:false}, {dd:35,pct:20,done:false}, {dd:40,pct:20,done:false}, {dd:45,pct:20,done:false}, {dd:55,pct:20,done:false} ]
+  };
+  const LS = 'qqq_rules_v1';
+  const $ = id => document.getElementById(id);
+  const fmt = (n, d=0) => n==null||isNaN(n) ? '—' : n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+  const pct = (x, d=1) => x==null||isNaN(x) ? '—' : (x*100).toFixed(d) + '%';
+  let cfg = (() => { try{ const c = JSON.parse(localStorage.getItem(LS)); if(c && Array.isArray(c.tiers)) return Object.assign(JSON.parse(JSON.stringify(DEFAULT_CFG)), c); }catch(e){} return JSON.parse(JSON.stringify(DEFAULT_CFG)); })();
+  const save = () => { try{ localStorage.setItem(LS, JSON.stringify(cfg)); }catch(e){} };
+  let q = null;   // {price, chg, time, status}
+
+  // 网页能直接读的实时 QQQ 价格只有 CoinGecko 上的代币化 QQQ（Ondo 发行、1:1 由真实 QQQ 支持），
+  // 和真实 QQQ 一般差 1% 以内；档位之间相差 5%，够用来判断是否触发，下单以券商报价为准
+  async function fetchQuote(){
+    const ids = ['invesco-qqq-etf-ondo-tokenized-etf', 'nasdaq-xstock'];
+    const r = await withTimeout(fetch('https://api.coingecko.com/api/v3/simple/price?ids=' + ids.join(',') + '&vs_currencies=usd&include_24hr_change=true&include_last_updated_at=true'), 12000);
+    if(!r.ok) throw new Error('CoinGecko ' + r.status);
+    const j = await r.json(), x = ids.map(id => j[id]).find(v => v && v.usd > 0);
+    if(!x) throw new Error('没有取到 QQQ 价格');
+    const price = x.usd;
+    if(price > cfg.peak){ cfg.peak = +price.toFixed(2); cfg.peakDate = new Date().toISOString().slice(0,10); save(); }
+    return {price, chg: x.usd_24h_change, time: new Date(x.last_updated_at * 1000)};
+  }
+
+  const dd = () => q ? 1 - q.price / cfg.peak : null;
+  function tierStatus(t, i){
+    if(t.done) return {cls:'done', k:'g', text:'已执行'};
+    if(!q) return {cls:'', k:'x', text:'—'};
+    const d = dd(), hit = d*100 >= t.dd, needF = i===0 && cfg.needFear;
+    const fear = Panic.fearConfirmed(Panic.getLast());
+    if(hit && (!needF || fear)) return {cls:'hit', k:'r', text:'已触发 · 待执行', hit:true};
+    if(hit && needF) return {cls:'wait', k:'y', text:'回撤已到 · 等恐慌确认'};
+    return {cls:'', k:'x', text:`还差 ${pct(1 - (1 - t.dd/100)/(1 - d))}`};
+  }
+
+  function renderLadder(){
+    const d = dd(), max = Math.max(60, ...cfg.tiers.map(t => t.dd + 5));
+    const lo = Math.max(0, Math.floor((Math.min(cfg.tiers[0]?.dd ?? 30, d!=null ? d*100 : 30) - 15) / 5) * 5);
+    const x = v => Math.max(0, Math.min(100, (v - lo) / (max - lo) * 100));
+    let h = `<div class="ladder"><div class="lt">`;
+    if(d!=null) h += `<div class="lf" style="width:${x(d*100).toFixed(2)}%"></div>`;
+    cfg.tiers.forEach((t,i) => { const st = tierStatus(t, i); h += `<div class="lm ${st.cls}" style="left:${x(t.dd).toFixed(2)}%"><b>${i+1}</b><span>${t.dd}%</span></div>`; });
+    if(d!=null) h += `<div class="ln" style="left:${x(d*100).toFixed(2)}%"><span>现在 ${(d*100).toFixed(1)}%</span></div>`;
+    $('qLadder').innerHTML = h + `</div></div>`;
+  }
+
+  function render(){
+    $('qAmmo').value = cfg.ammo; $('qPeak').value = cfg.peak; $('qNeedFear').checked = !!cfg.needFear;
+    let tot = 0;
+    let h = `<table><thead><tr><th>档位</th><th>QQQ 回撤 ≥</th><th>QQQ 触发价</th><th>投入比例</th><th>投入金额</th><th>约买 QQQ</th><th>状态</th><th>已执行</th><th></th></tr></thead><tbody>`;
+    cfg.tiers.forEach((t, i) => {
+      tot += +t.pct || 0;
+      const price = cfg.peak * (1 - t.dd/100), amt = cfg.ammo * t.pct/100, st = tierStatus(t, i);
+      h += `<tr class="${st.cls}"><td style="white-space:nowrap"><b>第 ${i+1} 档</b>${i===0&&cfg.needFear?'<div class="note">需恐慌确认</div>':''}</td>
+        <td class="n"><input type="number" step="1" min="1" max="95" data-i="${i}" data-k="dd" value="${t.dd}"> %</td>
+        <td class="n">${fmt(price,2)}</td>
+        <td class="n"><input type="number" step="1" min="0" max="100" data-i="${i}" data-k="pct" value="${t.pct}"> %</td>
+        <td class="n">$${fmt(amt)}</td>
+        <td class="n">${fmt(Math.floor(amt/price))} 股</td>
+        <td>${pillH(st.k, st.text)}</td>
+        <td><input type="checkbox" data-i="${i}" data-k="done" ${t.done?'checked':''}></td>
+        <td><button class="ghost" data-del="${i}" title="删除这一档" aria-label="删除第 ${i+1} 档">✕</button></td></tr>`;
+    });
+    h += '</tbody></table>';
+    if(Math.round(tot) !== 100) h += `<div class="warnline">各档比例合计 ${tot}%，不是 100%。</div>`;
+    if(!cfg.ammo) h += `<div class="warnline">还没填 QQQ 弹药金额，投入金额会显示为 0。</div>`;
+    $('qRules').innerHTML = h;
+    renderLadder();
+    if(!q){ $('qAdvice').innerHTML = ''; return; }
+    const d = dd(), tm = q.time.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit'});
+    $('qAside').innerHTML = `QQQ ≈ <span class="num">${fmt(q.price,2)}</span>（24 小时 <span class="num">${q.chg>=0?'+':''}${fmt(q.chg,2)}%</span>，${tm}，按代币化 QQQ 估算）· 前高 <span class="num">${fmt(cfg.peak,2)}</span> · 回撤 <span class="num">-${(d*100).toFixed(1)}%</span>`;
+    const L = [], hits = cfg.tiers.map((t,i) => ({t,i,st:tierStatus(t,i)})).filter(x => x.st.hit);
+    if(hits.length){
+      const amt = hits.reduce((a,x) => a + cfg.ammo*x.t.pct/100, 0);
+      L.push({k:'r', h:`<b>QQQ ${hits.map(x=>'第 '+(x.i+1)+' 档').join('、')} 已触发：合计约 $${fmt(amt)}，按现价约 ${fmt(Math.floor(amt/q.price))} 股 QQQ。</b>执行后勾选"已执行"。`});
+      const cur = $('sText').textContent;
+      if(!cur.includes('QQQ')) setStatus('sDot','sText','r', cur + `；QQQ ${hits.map(x=>'第 '+(x.i+1)+' 档').join('、')} 已触发`);
+    }
+    const next = cfg.tiers.map((t,i) => ({t,i})).find(x => !x.t.done && d*100 < x.t.dd);
+    if(next) L.push({k:'i', h:`QQQ 下一档是第 ${next.i+1} 档：再跌 <b class="num">${pct(1 - (1 - next.t.dd/100)/(1 - d))}</b>，到 <b class="num">${fmt(cfg.peak*(1-next.t.dd/100),2)}</b>。`});
+    $('qAdvice').innerHTML = L.length ? items(L) : '';
+  }
+
+  $('qRules').addEventListener('change', e => {
+    const el = e.target, i = +el.dataset.i, k = el.dataset.k; if(isNaN(i) || !k) return;
+    cfg.tiers[i][k] = k==='done' ? el.checked : (parseFloat(el.value) || 0);
+    if(k==='dd') cfg.tiers.sort((a,b) => a.dd - b.dd);
+    save(); render();
+  });
+  $('qRules').addEventListener('click', e => { const b = e.target.closest('[data-del]'); if(!b) return; cfg.tiers.splice(+b.dataset.del, 1); save(); render(); });
+  $('qAmmo').addEventListener('change', e => { cfg.ammo = parseFloat(e.target.value) || 0; save(); render(); });
+  $('qPeak').addEventListener('change', e => { const v = parseFloat(e.target.value); if(v > 0){ cfg.peak = v; save(); render(); } });
+  $('qNeedFear').addEventListener('change', e => { cfg.needFear = e.target.checked; save(); render(); });
+  $('qAddTier').onclick = () => { const l = cfg.tiers.length ? cfg.tiers[cfg.tiers.length-1].dd : 25; cfg.tiers.push({dd:Math.min(95, l+5), pct:0, done:false}); save(); render(); };
+  $('qResetCfg').onclick = () => { if(confirm('恢复默认档位？改过的档位和"已执行"勾选都会清掉（弹药保留）。')){ const a = cfg.ammo; cfg = JSON.parse(JSON.stringify(DEFAULT_CFG)); cfg.ammo = a; save(); render(); } };
+
+  async function run(){
+    try{ q = await fetchQuote(); log(`QQQ：${fmt(q.price,2)}，回撤 ${pct(dd())}`); }
+    catch(e){ log('QQQ 数据出错：' + e.message); }
+  }
+  render();
+  return { run, render };
 })();
 
 /* =====================================================================
@@ -1488,7 +1617,8 @@ async function runAll(){
   const btn=document.getElementById('run'), lbl=btn.querySelector('span');
   btn.disabled=true; lbl.textContent='检查中…';
   log('开始检查');
-  const [fgTime]=await Promise.all([Panic.run(), Usdc.run(), Val.run(), Btc.run()]);
+  const [fgTime]=await Promise.all([Panic.run(), Usdc.run(), Val.run(), Btc.run(), Qqq.run()]);
+  Qqq.render();   // 等美股恐慌数据到齐后再判断 QQQ 第 1 档的恐慌确认
   const f=t=>t.toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
   document.getElementById('oTime').innerHTML='<span>检查 '+f(new Date())+'</span>'+(fgTime?'<span>美股数据 '+f(fgTime)+'</span>':'')+'<span>数据源 CNN · History of Market · Morpho · DefiLlama · Ethereum RPC · CoinGecko · Alternative.me</span>';
   log('全部检查完成');
