@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚和 Compound 新的链上提案）。
+"""USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚、Compound 新的链上提案、
+Aave/Compound 利用率越过利率拐点、存款利率突变，以及标普 500 / QQQ / 比特币跌到买入档位）。
 
-由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据，
+由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
 
 推送密钥从环境变量 BARK_KEY 读取（GitHub Secrets），代码和日志里都不会出现。
@@ -9,6 +10,7 @@
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import sys
 import time
@@ -18,6 +20,7 @@ import urllib.request
 # ---------- 监控对象 ----------
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 AAVE_ATOKEN = "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c"  # Aave V3 aEthUSDC
+AAVE_POOL = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"    # Aave V3 主池（读利率和利率策略）
 COMET = "0xc3d688B66703497DAA19211EEdff47f25384cdc3"        # Compound V3 cUSDCv3
 MORPHO_VAULTS = {
     "steak": ("Morpho Steakhouse Prime", "0xbeef088055857739C12CD3765F20b7679Def0f51"),
@@ -33,7 +36,8 @@ SUSDE = "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497"
 # USDC / USDT 自己的美元价格：Chainlink 报价，偏离 0.25% 以上就会更新，最晚 24 小时更新一次
 STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
                 "usdt": ("USDT", "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D")}
-EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价"}
+EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
+               "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [
@@ -62,6 +66,31 @@ FAIL_LIMIT = 3                           # 连续读取失败几次才报警
 REMIND = {"warn": 6 * 3600, "crit": 2 * 3600}  # 异常持续时多久再提醒一次
 LEVEL_RANK = {"warn": 1, "crit": 2}
 HEARTBEAT_HOUR_HK = 9                    # 每天香港时间 9 点后发一条"运行正常"
+# 利用率拐点（Aave / Compound 的 USDC 拐点都是 90%，每次从链上读，治理改了也能跟上）
+RATE_JUMP_X, RATE_JUMP_PP = 1.5, 0.015   # 存款利率比 1 小时内最低点高 50% 以上、且至少多 1.5 个百分点
+RATE_JUMP_COOLDOWN = 6 * 3600            # 同一个池子的利率突变 6 小时内只推一次
+
+# ---------- 买入档位 ----------
+# 和检查页（index.html）里的默认规则保持一致；在手机上改了档位，这里也要同步改。
+# dd = 从前高的回撤（%），pct = 这一档投入弹药的比例（%），fear_n = 前几档需要恐慌确认
+BUY_TIERS = {
+    "voo": {"name": "标普 500 / VOO", "unit": "标普 500", "peak": 7818.93, "peak_date": "2026-10-06",
+            "voo_peak": 716.20, "dd": [15, 20, 25, 30, 40], "pct": [20, 20, 20, 20, 20], "fear_n": 1},
+    "qqq": {"name": "QQQ", "unit": "QQQ", "peak": 759.66, "peak_date": "2026-10-06",
+            "dd": [30, 35, 40, 45, 55], "pct": [20, 20, 20, 20, 20], "fear_n": 1},
+    "btc": {"name": "比特币", "unit": "BTC", "peak": 126198, "peak_date": "2025-10-06",
+            "dd": [60, 65, 70, 75, 80], "pct": [20, 20, 20, 20, 20], "fear_n": 2},
+}
+US_FEAR_VIX, US_FEAR_FG = 30, 25         # 美股恐慌确认：VIX ≥ 30 或 CNN 恐惧贪婪 ≤ 25
+BTC_FEAR_MAX = 20                        # 比特币前两档：加密恐惧贪婪 ≤ 20
+APPROACH_PP = 5                          # 离下一档还差 5 个百分点时先提醒（准备资金）
+REARM_PP = 5                             # 回撤收窄到档位以下 5 个百分点后，再跌到会重新提醒
+MARKET_FAIL_LIMIT = 36                   # 行情连续 6 小时读不到才提醒（买入提醒不急）
+CNN_URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
+CNN_HEADERS = {"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+               "origin": "https://edition.cnn.com", "referer": "https://edition.cnn.com/",
+               "accept": "application/json, text/plain, */*"}
 
 HK = dt.timezone(dt.timedelta(hours=8))
 
@@ -104,6 +133,33 @@ def eth_call_raw(to, data):
     raise RuntimeError(f"所有 RPC 都失败：{last}")
 
 
+def get_json(url, headers=None, timeout=12):
+    req = urllib.request.Request(url, headers=headers or {"user-agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def first_ok(*fns):
+    """依次尝试几个数据来源，返回第一个读到正数的结果。"""
+    last = None
+    for fn in fns:
+        try:
+            v = float(fn())
+            if v > 0:
+                return v
+        except Exception as e:
+            last = e
+    raise RuntimeError(f"所有来源都读不到：{str(last)[:120]}")
+
+
+def words(hexstr):
+    return [int(hexstr[2 + i * 64: 2 + (i + 1) * 64], 16) for i in range(len(hexstr[2:]) // 64)]
+
+
+def pad(addr):
+    return addr[2:].lower().rjust(64, "0")
+
+
 def balance_of(token, holder):
     return eth_call(token, "0x70a08231" + holder[2:].lower().rjust(64, "0"))
 
@@ -123,20 +179,38 @@ def gql(query):
 def read_aave():
     cash = balance_of(USDC, AAVE_ATOKEN) / 1e6
     tvl = total_supply(AAVE_ATOKEN) / 1e6
-    return {"tvl": tvl, "liq": cash}
+    out = {"tvl": tvl, "liq": cash, "util": 1 - cash / tvl if tvl else 0}
+    try:   # 利率和拐点读不到不影响可取现金的判断
+        w = words(eth_call_raw(AAVE_POOL, "0x35ea6a75" + pad(USDC)))      # getReserveData(USDC)
+        out["apy"] = math.expm1(w[2] / 1e27)                               # 存款利率（年化，复利）
+        out["borrow"] = math.expm1(w[4] / 1e27)
+        strategy = "0x" + hex(w[11])[2:].rjust(40, "0")
+        out["kink"] = words(eth_call_raw(strategy, "0x131e889c" + pad(USDC)))[0] / 1e27   # getInterestRateData → 最优利用率
+    except Exception as e:
+        print("Aave 利率读取失败：", str(e)[:120])
+    return out
 
 
 def read_comp():
     cash = balance_of(USDC, COMET) / 1e6
     tvl = total_supply(COMET) / 1e6
-    return {"tvl": tvl, "liq": min(cash, tvl)}
+    out = {"tvl": tvl, "liq": min(cash, tvl)}
+    try:
+        util = eth_call(COMET, "0x7eb71131")                               # getUtilization()
+        out["util"] = util / 1e18
+        rate = eth_call(COMET, "0xd955759d" + hex(util)[2:].rjust(64, "0"))   # getSupplyRate(util)，每秒利率
+        out["apy"] = math.expm1(rate * 31_536_000 / 1e18)
+        out["kink"] = eth_call(COMET, "0xa5b4ff79") / 1e18                 # supplyKink()
+    except Exception as e:
+        print("Compound 利率读取失败：", str(e)[:120])
+    return out
 
 
 def read_morpho():
     parts = []
     for key, (_, addr) in MORPHO_VAULTS.items():
         parts.append(
-            f'{key}: vaultV2ByAddress(address:"{addr}", chainId:1){{ totalAssetsUsd liquidityUsd sharePrice '
+            f'{key}: vaultV2ByAddress(address:"{addr}", chainId:1){{ totalAssetsUsd liquidityUsd sharePrice netApy '
             f'adapters{{ items{{ address }} }} pendingConfigs{{ items{{ functionName validAt txHash }} }} }}'
         )
     data = gql("{ " + " ".join(parts) + " }")
@@ -147,6 +221,7 @@ def read_morpho():
             "tvl": v["totalAssetsUsd"],
             "liq": v["liquidityUsd"],
             "share": v["sharePrice"],
+            "apy": v.get("netApy"),
             "pending": [p for p in v["pendingConfigs"]["items"]],
             "unsafe": [],
         }
@@ -191,6 +266,58 @@ def read_stables():
 
 def read_gov():
     return {"count": eth_call(COMP_GOV, "0xda35c664")}   # proposalCount()
+
+
+def yahoo_price(symbol):
+    return first_ok(*(lambda h=h: get_json(f"https://{h}.finance.yahoo.com/v8/finance/chart/{symbol}"
+                                           "?range=1d&interval=1d")["chart"]["result"][0]["meta"]["regularMarketPrice"]
+                      for h in ("query2", "query1")))
+
+
+def read_market():
+    """读买入档位要用的行情：返回 ({资产: {price, fear, fear_txt}}, {资产: 错误信息})。"""
+    res, errs = {}, {}
+    cnn = {}
+    try:   # 标普 500、VIX、CNN 恐惧贪婪：和检查页同一个来源
+        j = get_json(CNN_URL, CNN_HEADERS)
+        cnn = {"spx": j["market_momentum_sp500"]["data"][-1]["y"],
+               "vix": j["market_volatility_vix"]["data"][-1]["y"],
+               "fg": j["fear_and_greed"]["score"]}
+    except Exception as e:
+        print("CNN 恐惧贪婪读取失败，改用雅虎：", str(e)[:80])
+    try:
+        vix = first_ok(lambda: cnn["vix"], lambda: yahoo_price("%5EVIX"))
+    except Exception:
+        vix = None
+    fg = cnn.get("fg")
+    us_fear = (vix is not None and vix >= US_FEAR_VIX) or (fg is not None and fg <= US_FEAR_FG)
+    us_txt = "VIX " + (f"{vix:.1f}" if vix is not None else "未取到") + \
+             "，CNN 恐惧贪婪 " + (f"{fg:.0f}" if fg is not None else "未取到")
+    sources = {
+        "voo": lambda: first_ok(lambda: cnn["spx"], lambda: yahoo_price("%5EGSPC")),
+        # 雅虎读不到时用 CoinGecko 上的代币化 QQQ（和真实 QQQ 一般差 1% 以内）
+        "qqq": lambda: first_ok(lambda: yahoo_price("QQQ"),
+                                lambda: get_json("https://api.coingecko.com/api/v3/simple/price"
+                                                 "?ids=invesco-qqq-etf-ondo-tokenized-etf&vs_currencies=usd")
+                                ["invesco-qqq-etf-ondo-tokenized-etf"]["usd"]),
+    }
+    for key, fn in sources.items():
+        try:
+            res[key] = {"price": fn(), "fear": us_fear, "fear_txt": us_txt}
+        except Exception as e:
+            errs[key] = str(e)
+    try:
+        btc = first_ok(lambda: get_json("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd")["bitcoin"]["usd"],
+                       lambda: get_json("https://api.coinbase.com/v2/prices/BTC-USD/spot")["data"]["amount"])
+        try:
+            crypto_fg = int(get_json("https://api.alternative.me/fng/?limit=1")["data"][0]["value"])
+        except Exception:
+            crypto_fg = None
+        res["btc"] = {"price": btc, "fear": crypto_fg is not None and crypto_fg <= BTC_FEAR_MAX,
+                      "fear_txt": "加密恐惧贪婪 " + (str(crypto_fg) if crypto_fg is not None else "未取到")}
+    except Exception as e:
+        errs["btc"] = str(e)
+    return res, errs
 
 
 def read_all():
@@ -238,6 +365,8 @@ def evaluate(res, errs, state, now):
     shares = state.setdefault("share", {})
     fails = state.setdefault("fail", {})
     seen_pending = state.setdefault("pending", {})
+    apy_hist = state.setdefault("apy", {})
+    rate_sent = state.setdefault("rate_sent", {})
 
     for key in POOL_NAMES:
         name = POOL_NAMES[key]
@@ -276,6 +405,31 @@ def evaluate(res, errs, state, now):
                                            f"从 {fmt_usd(p24)} 降到 {fmt_usd(tvl)}。")
         h.append([now, tvl])
         hist[key] = [x for x in h if x[0] >= now - 26 * 3600]
+
+        # 利用率越过利率拐点：拐点以上利率陡升、可取现金很薄，大户再取一笔就可能见底
+        util, kink, apy = d.get("util"), d.get("kink"), d.get("apy")
+        if util is not None and kink and util >= kink:
+            rates = f"存款利率 {apy:.2%}" if apy is not None else ""
+            if d.get("borrow") is not None:
+                rates += f"，借款利率 {d['borrow']:.2%}"
+            active[f"kink:{key}"] = ("warn", f"{name} 利用率 {util:.1%}，越过 {kink:.0%} 拐点",
+                                     f"{rates}，可取 {fmt_usd(liq)}。拐点以上利率会加速上涨，逼借款人还钱、吸引新存款，"
+                                     "通常几小时到几天回落；这段时间可取余额很薄，大户再取一笔就可能取不出来。")
+
+        # 存款利率突变：通常是大户取走存款或借款暴增，比可取现金跌到报警线更早
+        if apy is not None:
+            ah = apy_hist.setdefault(key, [])
+            recent = [v for t, v in ah if t >= now - 3900]
+            lo = min(recent) if recent else None
+            if (lo is not None and apy >= lo * RATE_JUMP_X and apy - lo >= RATE_JUMP_PP
+                    and now - rate_sent.get(key, 0) >= RATE_JUMP_COOLDOWN):
+                extra = f"利用率 {util:.1%}，" if util is not None else ""
+                events.append(("warn", f"{name} 存款利率 1 小时内从 {lo:.2%} 跳到 {apy:.2%}",
+                               f"{extra}可取 {fmt_usd(liq)}（占存款 {ratio:.1%}）。利率突然跳升通常是有大户取走存款或借款暴增，"
+                               "可取余额会同时变薄，先看一下检查页。"))
+                rate_sent[key] = now
+            ah.append([now, apy])
+            apy_hist[key] = [x for x in ah if x[0] >= now - 2 * 3600]
 
         if key not in MORPHO_VAULTS:
             continue
@@ -368,6 +522,90 @@ def evaluate(res, errs, state, now):
     return active, events
 
 
+def tier_price(cfg, s, dd_pct):
+    """回撤 dd_pct% 对应的价格说明。"""
+    p = s["peak"] * (1 - dd_pct / 100)
+    if "voo_peak" in cfg:
+        voo = cfg["voo_peak"] * s["peak"] / cfg["peak"] * (1 - dd_pct / 100)
+        return f"标普 500 约 {p:,.0f}，VOO 约 {voo:,.2f} 美元"
+    return f"{cfg['unit']} 约 {p:,.2f} 美元" if p < 10_000 else f"{cfg['unit']} 约 {p:,.0f} 美元"
+
+
+def evaluate_market(mkt, merrs, state, now):
+    """买入档位。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events, parts = {}, [], []
+    tiers = state.setdefault("tiers", {})
+    fails = state.setdefault("fail", {})
+    base = PAGE.split("#")[0]
+    for key, cfg in BUY_TIERS.items():
+        name = cfg["name"]
+        if key in merrs:
+            fails["mkt:" + key] = fails.get("mkt:" + key, 0) + 1
+            if fails["mkt:" + key] >= MARKET_FAIL_LIMIT:
+                active[f"data:{key}"] = ("warn", f"{name} 行情读取失败",
+                                         f"已经 {fails['mkt:' + key] // 6} 小时读不到价格，买入档位提醒暂时失效，请打开检查页看。")
+            parts.append(f"{cfg['unit']} 未取到")
+            continue
+        fails["mkt:" + key] = 0
+        m = mkt[key]
+        price = m["price"]
+        s = tiers.setdefault(key, {"peak": cfg["peak"], "hit": {}, "near": None})
+        if price > s["peak"]:   # 创新高：开始新一轮，档位按新高重算
+            s.update(peak=price, hit={}, near=None)
+        dd = (1 - price / s["peak"]) * 100
+        url = base + ("#btc" if key == "btc" else "")
+        unit_now = f"{cfg['unit']} {price:,.2f}" if price < 10_000 else f"{cfg['unit']} {price:,.0f}"
+
+        fired, waiting = [], []
+        for i, t in enumerate(cfg["dd"]):
+            k = str(i)
+            if dd < t - REARM_PP:
+                s["hit"].pop(k, None)   # 已经明显反弹，之后再跌到会重新提醒
+                continue
+            if dd < t:
+                continue
+            if i < cfg["fear_n"] and not m["fear"]:
+                if k not in s["hit"]:
+                    waiting.append(i)
+                    s["hit"][k] = "wait"
+            elif s["hit"].get(k) != "fired":
+                fired.append(i)
+                s["hit"][k] = "fired"
+        if fired:
+            lines = "；".join(f"第 {i + 1} 档（回撤 ≥ {cfg['dd'][i]}%）投入弹药的 {cfg['pct'][i]}%" for i in fired)
+            events.append(("warn", f"{name} 触发买入：第 {'、'.join(str(i + 1) for i in fired)} 档",
+                           f"现价 {unit_now}，从前高回撤 {dd:.1f}%。按你冷静时定的规则：{lines}。"
+                           f"{m['fear_txt']}。已经手动买过的话忽略这条，并在检查页勾上\"已执行\"。", url))
+        if waiting:
+            cond = (f"VIX ≥ {US_FEAR_VIX} 或 CNN 恐惧贪婪 ≤ {US_FEAR_FG}" if key != "btc"
+                    else f"加密恐惧贪婪 ≤ {BTC_FEAR_MAX}")
+            events.append(("info", f"{name} 回撤到了第 {'、'.join(str(i + 1) for i in waiting)} 档，等恐慌确认",
+                           f"现价 {unit_now}，回撤 {dd:.1f}%。这一档要求{cond}，现在{m['fear_txt']}，"
+                           "还没满足；满足时会再推送。", url))
+
+        # 接近下一档：提前准备资金（美股从券商转账要 2~5 个工作日）
+        nxt = next((i for i, t in enumerate(cfg["dd"]) if str(i) not in s["hit"] and dd < t), None)
+        if nxt is not None:
+            t = cfg["dd"][nxt]
+            if dd >= t - APPROACH_PP and s.get("near") != nxt:
+                if key == "btc":
+                    prep = "提前确认买币的资金和交易所通道都准备好。"
+                elif nxt == 0:
+                    prep = "前 4 档要用的钱要提前从 USDC 调到券商账户，转账通常 2~5 个工作日，按检查页的资金调拨提示准备。"
+                else:
+                    prep = "确认券商账户里这一档的钱已经到位。"
+                events.append(("info", f"{name} 离第 {nxt + 1} 档只差 {t - dd:.1f} 个百分点",
+                               f"现价 {unit_now}，回撤 {dd:.1f}%；第 {nxt + 1} 档在回撤 {t}%（{tier_price(cfg, s, t)}）。"
+                               + prep, url))
+                s["near"] = nxt
+            elif dd < t - APPROACH_PP - 3 and s.get("near") == nxt:
+                s["near"] = None   # 离开了，之后再接近会重新提醒
+            parts.append(f"{cfg['unit']} 回撤 {dd:.1f}%（第 {nxt + 1} 档 {t}%）")
+        else:
+            parts.append(f"{cfg['unit']} 回撤 {dd:.1f}%（各档都已触发）")
+    return active, events, "买入档位：" + " · ".join(parts)
+
+
 def summary(res, errs):
     lines = []
     for key, name in POOL_NAMES.items():
@@ -376,7 +614,12 @@ def summary(res, errs):
             continue
         d = res[key]
         ratio = d["liq"] / d["tvl"] if d["tvl"] else 0
-        lines.append(f"{name}：存款 {fmt_usd(d['tvl'])}，可取 {ratio:.0%}")
+        line = f"{name}：存款 {fmt_usd(d['tvl'])}，可取 {ratio:.0%}"
+        if d.get("util") is not None and d.get("kink"):
+            line += f"，利用率 {d['util']:.0%}（拐点 {d['kink']:.0%}）"
+        if d.get("apy") is not None:
+            line += f"，存款利率 {d['apy']:.2%}"
+        lines.append(line)
     if "stable" in res:
         st = res["stable"]
         lines.append(f"USDC {st['usdc']:.4f} · USDT {st['usdt']:.4f}（美元）")
@@ -455,14 +698,20 @@ def main():
     now = int(time.time())
     res, errs = read_all()
     active, events = evaluate(res, errs, state, now)
-    print(summary(res, errs))
+    mkt, merrs = read_market()
+    m_active, m_events, m_line = evaluate_market(mkt, merrs, state, now)
+    active.update(m_active)
+    events += m_events
+    text = summary(res, errs) + "\n" + m_line
+    print(text)
 
     if args.test and args.test_level != "info":
         push(args.test_level, "测试推送（不是真实报警）",
-             "这是一条测试，用来确认这个级别的通知会不会响铃和弹出。\n" + summary(res, errs), args.dry_run)
+             "这是一条测试，用来确认这个级别的通知会不会响铃和弹出。\n" + text, args.dry_run)
     elif args.test or first_run:
         push("info", "盯链机器人已连接" if first_run else "测试推送",
-             "每 10 分钟检查一次 4 个 USDC 池子、USDC/USDT/USDe 价格和 Compound 提案，有异常会推送到这里。\n" + summary(res, errs), args.dry_run)
+             "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案，"
+             "以及标普 500 / QQQ / 比特币的买入档位，有异常会推送到这里。\n" + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
     for aid, (lvl, title, body) in active.items():
@@ -486,7 +735,7 @@ def main():
     if (not first_run and today.hour >= HEARTBEAT_HOUR_HK
             and state.get("heartbeat") != today.strftime("%Y-%m-%d")):
         status = "目前没有异常。" if not alerts else f"有 {len(alerts)} 项异常仍未解除。"
-        push("quiet", "盯链机器人运行正常", status + "\n" + summary(res, errs), args.dry_run)
+        push("quiet", "盯链机器人运行正常", status + "\n" + text, args.dry_run)
         state["heartbeat"] = today.strftime("%Y-%m-%d")
     elif first_run:
         state["heartbeat"] = today.strftime("%Y-%m-%d") if today.hour >= HEARTBEAT_HOUR_HK else ""
