@@ -69,6 +69,13 @@ USDE_COLL_GROW = 0.15                    # Aave 的 USDe 系抵押品 24 小时�
 USDE_COLL_STEP = 2.5e8                   # 抵押品规模每跨过一个 2.5 亿台阶（从 15 亿起）提醒一次
 USDE_COLL_FLOOR = 1.5e9
 FAIL_LIMIT = 3                           # 连续读取失败几次才报警
+# 用户 2026-12-03 定的原则：只是挤兑就不动（利率会把钱拉回来，通常几小时恢复，等的时候利息更高）；
+# 挤兑再加上"本金有风险"的信号（坏账、非主流抵押品、稳定币脱锚、被黑）才马上取。推送标题和结论按这两类写。
+SQUEEZE_WARN = ("按你的原则：这只是挤兑，不用动。利率会把钱拉回来，通常几小时恢复，这段时间利息反而更高。"
+                "只有同时收到「本金风险」推送（坏账、非主流抵押品、稳定币脱锚），或者看到被黑的消息，才要取。")
+SQUEEZE_CRIT = ("流出很猛，大概率仍只是挤兑，但先花 1 分钟确认：有没有被黑、坏账、抵押品崩盘的消息，"
+                "有没有同时收到「本金风险」推送。都没有就不用动，利率会把钱拉回来。")
+PRINCIPAL = "按你的原则：这类是本金可能受损，先取先走，不要等它自己恢复。"
 REMIND = {"warn": 6 * 3600, "crit": 2 * 3600}  # 异常持续时多久再提醒一次
 LEVEL_RANK = {"warn": 1, "crit": 2}
 HEARTBEAT_HOUR_HK = 9                    # 每天香港时间 9 点后发一条"运行正常"
@@ -550,8 +557,9 @@ def evaluate(res, errs, state, now):
             if force is not None and force > liq * 1.05 + 10_000:
                 pen = d.get("penalty") or 0
                 body += (f"金库的其他借贷市场还有 {fmt_usd(force - liq)} 可取，要用强制取款"
-                         f"（forceDeallocate，{'不收罚金' if pen == 0 else f'罚金 {pen:.2%}'}）。")
-            active[f"liq:{key}"] = (lvl, f"{name} 可取现金只剩 {ratio:.1%}", body)
+                         f"（forceDeallocate，{'不收罚金' if pen < 0.00005 else f'罚金 {pen:.2%}'}）。")
+            body += SQUEEZE_CRIT if lvl == "crit" else SQUEEZE_WARN
+            active[f"liq:{key}"] = (lvl, f"挤兑：{name} 可取现金只剩 {ratio:.1%}", body)
 
         # 2) 存款快速流出
         h = hist.setdefault(key, [])
@@ -561,13 +569,14 @@ def evaluate(res, errs, state, now):
             drop = 1 - tvl / p1
             if drop >= OUT_1H_WARN:
                 lvl = "crit" if drop >= OUT_1H_CRIT else "warn"
-                active[f"out1h:{key}"] = (lvl, f"{name} 1 小时内存款流出 {drop:.1%}",
-                                          f"从 {fmt_usd(p1)} 降到 {fmt_usd(tvl)}，可能有大户在撤离。")
+                active[f"out1h:{key}"] = (lvl, f"挤兑：{name} 1 小时内存款流出 {drop:.1%}",
+                                          f"从 {fmt_usd(p1)} 降到 {fmt_usd(tvl)}，可能有大户在撤离。"
+                                          + (SQUEEZE_CRIT if lvl == "crit" else SQUEEZE_WARN))
         if p24 and tvl < p24:
             drop = 1 - tvl / p24
             if drop >= OUT_24H_WARN:
-                active[f"out24h:{key}"] = ("warn", f"{name} 24 小时内存款流出 {drop:.1%}",
-                                           f"从 {fmt_usd(p24)} 降到 {fmt_usd(tvl)}。")
+                active[f"out24h:{key}"] = ("warn", f"挤兑：{name} 24 小时内存款流出 {drop:.1%}",
+                                           f"从 {fmt_usd(p24)} 降到 {fmt_usd(tvl)}。" + SQUEEZE_WARN)
         h.append([now, tvl])
         hist[key] = [x for x in h if x[0] >= now - 26 * 3600]
 
@@ -577,9 +586,9 @@ def evaluate(res, errs, state, now):
             rates = f"存款利率 {apy:.2%}" if apy is not None else ""
             if d.get("borrow") is not None:
                 rates += f"，借款利率 {d['borrow']:.2%}"
-            active[f"kink:{key}"] = ("warn", f"{name} 利用率 {util:.1%}，越过 {kink:.0%} 拐点",
+            active[f"kink:{key}"] = ("warn", f"挤兑：{name} 利用率 {util:.1%}，越过 {kink:.0%} 拐点",
                                      f"{rates}，可取 {fmt_usd(liq)}。拐点以上利率会加速上涨，逼借款人还钱、吸引新存款，"
-                                     "通常几小时到几天回落；这段时间可取余额很薄，大户再取一笔就可能取不出来。")
+                                     "通常几小时到几天回落；这段时间单笔大额取款可能失败。" + SQUEEZE_WARN)
 
         # 存款利率突变：通常是大户取走存款或借款暴增，比可取现金跌到报警线更早
         if apy is not None:
@@ -589,9 +598,9 @@ def evaluate(res, errs, state, now):
             if (lo is not None and apy >= lo * RATE_JUMP_X and apy - lo >= RATE_JUMP_PP
                     and now - rate_sent.get(key, 0) >= RATE_JUMP_COOLDOWN):
                 extra = f"利用率 {util:.1%}，" if util is not None else ""
-                events.append(("warn", f"{name} 存款利率 1 小时内从 {lo:.2%} 跳到 {apy:.2%}",
+                events.append(("warn", f"挤兑：{name} 存款利率 1 小时内从 {lo:.2%} 跳到 {apy:.2%}",
                                f"{extra}可取 {fmt_usd(liq)}（占存款 {ratio:.1%}）。利率突然跳升通常是有大户取走存款或借款暴增，"
-                               "可取余额会同时变薄，先看一下检查页。"))
+                               "可取余额会同时变薄。" + SQUEEZE_WARN))
                 rate_sent[key] = now
             ah.append([now, apy])
             apy_hist[key] = [x for x in ah if x[0] >= now - 2 * 3600]
@@ -602,8 +611,9 @@ def evaluate(res, errs, state, now):
         # 3) Morpho 份额价格下跌 = 坏账已经记到存款人头上
         sp, last = d["share"], shares.get(key)
         if last and sp < last * (1 - SHARE_DROP):
-            events.append(("crit", f"{name} 份额价格下跌 {1 - sp / last:.2%}",
-                           f"份额价格从 {last:.6f} 跌到 {sp:.6f}，通常表示金库出现了坏账损失。"))
+            events.append(("crit", f"本金风险：{name} 份额价格下跌 {1 - sp / last:.2%}",
+                           f"份额价格从 {last:.6f} 跌到 {sp:.6f}，通常表示金库出现了坏账，损失已经记到存款人头上。"
+                           + PRINCIPAL + "先看坏账多大、还会不会继续扩大。"))
         shares[key] = sp
 
         # 4)、5) 来自 Morpho 接口；接口读不到时沿用上次的报警，不误报"已恢复"
@@ -616,8 +626,9 @@ def evaluate(res, errs, state, now):
         # 4) 借给了白名单外的抵押品
         if d["unsafe"]:
             items = "、".join(f"{c} {fmt_usd(u)}" for c, u in d["unsafe"])
-            active[f"unsafe:{key}"] = ("crit", f"{name} 出现非主流抵押品",
-                                       f"金库把钱借给了：{items}。平时只应该是 BTC/ETH 类抵押品。")
+            active[f"unsafe:{key}"] = ("crit", f"本金风险：{name} 出现非主流抵押品",
+                                       f"金库把钱借给了：{items}。平时只应该是 BTC/ETH 类抵押品。"
+                                       "这类抵押品一崩，坏账由存款人分摊（2025-11 Stream Finance 的 xUSD 就是这样）。" + PRINCIPAL)
 
         # 5) 金库经理排队中的配置变更（Morpho V2 有时间锁，生效前就能看到）
         ids = {p["txHash"] + p["functionName"] for p in d["pending"]}
@@ -628,7 +639,8 @@ def evaluate(res, errs, state, now):
                 when = dt.datetime.fromtimestamp(int(p["validAt"]), HK).strftime("%m-%d %H:%M")
                 lines.append(f"{p['functionName']}（香港时间 {when} 后可生效）")
             events.append(("warn", f"{name} 有排队中的配置变更",
-                           "金库经理提交了：" + "；".join(lines) + "。可能是新增借贷市场或调整额度，建议看一眼。"))
+                           "金库经理提交了：" + "；".join(lines) + "。可能是新增借贷市场或调整额度，建议看一眼："
+                           "新增市场的抵押品如果不是 BTC/ETH 类，就属于本金风险，生效前要取出来。"))
         seen_pending[key] = sorted(ids)
 
     if "morpho_api" in errs:
@@ -651,10 +663,12 @@ def evaluate(res, errs, state, now):
         u = res["usde"]
         if u["price"] < USDE_WARN:
             lvl = "crit" if u["price"] < USDE_CRIT else "warn"
-            active["peg:usde"] = (lvl, f"USDe 脱锚：{u['price']:.4f}",
+            active["peg:usde"] = (lvl, ("本金风险：" if lvl == "crit" else "") + f"USDe 脱锚：{u['price']:.4f}",
                                   f"在 Curve 上卖 10 万 USDe 只能换到 {u['price'] * 100_000:,.0f} USDC。"
                                   f"Aave 上有 {fmt_usd(u['coll'])} 的 USDe 系抵押品借走了 USDC/USDT，"
-                                  "脱锚持续会让 Aave USDC 池出现坏账或取不出钱，请留意 Aave 可取现金。")
+                                  "脱锚持续会让 Aave USDC 池出现坏账。"
+                                  + ("跌破 0.97 就属于本金风险。" + PRINCIPAL + "先从 Aave 取。" if lvl == "crit"
+                                     else "还在 0.97 以上先盯着，跌破 0.97 或持续下跌就从 Aave 取。"))
         h = hist.setdefault("usde", [])
         old = [v for t, v in h if now - 24 * 3600 - 1800 <= t <= now - 23 * 3600]
         if old and u["coll"] > old[0] * (1 + USDE_COLL_GROW):
@@ -682,11 +696,15 @@ def evaluate(res, errs, state, now):
             sym = STABLE_FEEDS[key][0]
             if price < PEG_WARN:
                 lvl = "crit" if price < PEG_CRIT else "warn"
-                extra = ("你在四个池子里的钱全是 USDC，按这个价格计算本金已经缩水。"
-                         if key == "usdc" else "USDT 是最大的稳定币，也是 Aave 上第二大的稳定币市场，脱锚会冲击整个 DeFi 借贷和稳定币市场。")
-                active[f"peg:{key}"] = (lvl, f"{sym} 脱锚：{price:.4f} 美元",
+                extra = ("你在四个池子里的钱全是 USDC，按这个价格计算本金已经缩水。按稳定币危机预案：先等 15～30 分钟，"
+                         "确认只有 USDC 跌还是都跌、Circle 怎么说；只是恐慌就不动，原因不明或储备造假再撤"
+                         "（先取 Compound，再取 Morpho，最后取 Aave）。"
+                         if key == "usdc" else "USDT 是最大的稳定币，也是 Aave 上第二大的稳定币市场，脱锚会冲击整个 DeFi 借贷和稳定币市场。"
+                         "先看官方公告和储备情况。")
+                pre = "本金风险：" if key == "usdc" and lvl == "crit" else ""
+                active[f"peg:{key}"] = (lvl, f"{pre}{sym} 脱锚：{price:.4f} 美元",
                                         f"Chainlink 报价 {sym} = {price:.4f} 美元（偏离 {1 - price:.2%}）。" + extra +
-                                        "先看官方公告和储备情况，别在恐慌中低价卖出。")
+                                        "别在恐慌中低价卖出。")
 
     # 8) Compound 有新的链上治理提案（投票期加时间锁要好几天，看到了还来得及撤）
     if "gov" in res:
