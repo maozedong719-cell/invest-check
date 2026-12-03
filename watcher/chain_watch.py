@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚、Compound 新的链上提案、
 Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
-以及比特币椭圆曲线密码的"量子金丝雀"：公钥公开的谜题地址和 2009–2010 年老币有没有被转走）。
+以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -43,14 +43,14 @@ STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
                 "usdt": ("USDT", "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D")}
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
-               "canary": "量子金丝雀"}
+               "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
-RPCS = [
+RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
     "https://ethereum-rpc.publicnode.com",
-    "https://eth.llamarpc.com",
-    "https://cloudflare-eth.com",
-    "https://rpc.ankr.com/eth",
+    "https://eth.drpc.org",
+    "https://1rpc.io/eth",
+    "https://eth-mainnet.public.blastapi.io",
 ]
 MORPHO_API = "https://api.morpho.org/graphql"
 PAGE = "https://maozedong719-cell.github.io/invest-check/#usdc"
@@ -98,7 +98,7 @@ CNN_HEADERS = {"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
                "origin": "https://edition.cnn.com", "referer": "https://edition.cnn.com/",
                "accept": "application/json, text/plain, */*"}
 
-# ---------- 量子金丝雀：有人能从公钥算出私钥时，最先会被取走的比特币 ----------
+# ---------- 量子金丝雀：有人能从公钥算出私钥时，最先会动的币和地址 ----------
 BTC_APIS = ["https://mempool.space/api", "https://blockstream.info/api"]
 # 2015 年"比特币谜题"：创建者 2019 年故意公开了这些地址的公钥，私钥位数 = 编号（比特币正常是 256 位），只差算力。
 # #135 在 2026-07-28 被暴力破解取走 13.5 BTC；#140 只难约 6 倍，被取走算黄灯；#145 起靠公开算力算不出来，被取走算红灯。
@@ -106,8 +106,21 @@ CANARY_PUZZLES = {
     140: ("1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo", "warn"),
     145: ("19GpszRNUej5yYqxXoLnbZWKew3KdVLkXg", "crit"),
     150: ("1MUJSJYtGPVGkBCTqGspnxyHahpt5Te8jy", "crit"),
+    155: ("1AoeP37TmHdFh8uN72fu9AqgtLrUwcv2wJ", "crit"),
     160: ("1NBC8uXJy1GiJ6drkiZa1WuKn51ps7EPTv", "crit"),
 }
+# 以太坊上用"Nick 方法"部署系统合约的地址：先随手挑一个签名，再从签名反推出发送地址，所以全世界没有人有这些地址的私钥。
+# 2026-12-03 核实：每个都只发过部署那 1 笔交易（nonce = 1）。它们再发出任何交易，就等于有人从公钥算出了 256 位私钥。
+CANARY_NICK = {
+    "EIP-1820": "0xa990077c3205cbdf861e17fa532eeb069ce9ff96",
+    "确定性部署代理": "0x3fab184622dc19b6109349b94811493bf2a45362",
+    "ERC-2470": "0xbb6e024b9cffacb947a71991e386681b1cd1477d",
+    "EIP-4788": "0x0b799c86a49deeb90402691f1041aa3af2d3c875",
+    "EIP-2935": "0x3462413af4609098e1e27a490f554f260213d685",
+    "EIP-7002": "0x8646861a7cf453ddd086874d622b0696de5b9674",
+    "EIP-7251": "0x13d1913d623e6a9d8811736359e50fd31fe54fca",
+}
+CANARY_NICK_NONCE = 1
 CANARY_GONE_BTC = 1.0          # 余额掉到 1 BTC 以下 = 已被取走（地址偶尔会收到零钱）
 # 2009–2010 年区块的挖矿奖励（P2PK，公钥一直公开在链上），2026-12-03 核实全部没动过；第 20 块以内基本是中本聪的
 CANARY_OLD = [
@@ -415,9 +428,37 @@ def btc_api(path):
     raise RuntimeError(f"比特币接口都读不到：{str(last)[:120]}")
 
 
+def eth_nonces(addrs):
+    """一次批量读出各地址已确认和含待确认交易的 nonce。问两个节点取较小值，防止单个节点出错误报。"""
+    calls = []
+    for i, a in enumerate(addrs):
+        calls += [{"jsonrpc": "2.0", "id": 2 * i, "method": "eth_getTransactionCount", "params": [a, "latest"]},
+                  {"jsonrpc": "2.0", "id": 2 * i + 1, "method": "eth_getTransactionCount", "params": [a, "pending"]}]
+    answers, last = [], None
+    for rpc in RPCS:
+        try:
+            r = {x["id"]: int(x["result"], 16) for x in post_json(rpc, calls)}
+            if len(r) == len(calls) and min(r.values()) >= CANARY_NICK_NONCE:
+                answers.append(r)
+                if len(answers) == 2:
+                    break
+            else:
+                last = "返回不完整"
+        except Exception as e:
+            last = e
+    if not answers:
+        raise RuntimeError(f"以太坊节点都读不到：{str(last)[:120]}")
+    return [(min(a[2 * i] for a in answers), min(a[2 * i + 1] for a in answers)) for i in range(len(addrs))]
+
+
 def read_canary(now):
-    """量子金丝雀：谜题地址余额（含内存池里待确认的转出），老币每轮轮流查一部分。"""
+    """量子金丝雀：谜题地址余额（含内存池里待确认的转出），老币每轮轮流查一部分，以太坊无主地址的 nonce。"""
     out = {"puzzle": {}, "old": {}}
+    try:
+        ns = eth_nonces(list(CANARY_NICK.values()))
+        out["nick"] = {name: {"nonce": n, "pending": p} for name, (n, p) in zip(CANARY_NICK, ns)}
+    except Exception as e:
+        out["nick"], out["nick_err"] = None, str(e)[:200]
     for n, (addr, _) in CANARY_PUZZLES.items():
         d = btc_api(f"/address/{addr}")
         cs, ms = d["chain_stats"], d["mempool_stats"]
@@ -748,7 +789,7 @@ def evaluate_market(mkt, merrs, state, now):
     return active, events, "买入档位：" + " · ".join(parts)
 
 
-CANARY_RANK = {"ok": 0, "unspent": 0, "pending": 1, "gone": 2, "spent": 2}
+CANARY_RANK = {"ok": 0, "unspent": 0, "pending": 1, "gone": 2, "spent": 2, "moved": 2}
 
 
 def evaluate_canary(can, cerr, state, now):
@@ -802,12 +843,39 @@ def evaluate_canary(can, cerr, state, now):
                        "成批出现就要当作椭圆曲线可能被攻破来处理。" + pause, CANARY_URL))
         cs["many_sent"] = True
 
+    ns = cs.setdefault("nick", {})
+    if can.get("nick") is None:
+        fails["canary_eth"] = fails.get("canary_eth", 0) + 1
+        print("以太坊金丝雀读取失败：", can.get("nick_err"))
+        if fails["canary_eth"] >= CANARY_FAIL_LIMIT:
+            active["data:canary_eth"] = ("warn", "以太坊金丝雀读取失败",
+                                         f"已经 {fails['canary_eth'] // 6} 小时读不到以太坊节点，无主地址的提醒暂时失效。")
+    else:
+        fails["canary_eth"] = 0
+        for name, addr in CANARY_NICK.items():
+            d = can["nick"][name]
+            new = "moved" if d["nonce"] > CANARY_NICK_NONCE else ("pending" if d["pending"] > d["nonce"] else "ok")
+            if CANARY_RANK[new] > CANARY_RANK[ns.get(name, "ok")]:
+                events.append(("crit", f"【红灯·铁证】以太坊 {name} 部署地址发出了交易" + ("（还没确认）" if new == "pending" else ""),
+                               "这个地址是从随手挑的签名反推出来的，全世界没有人有它的私钥，链上只发过部署合约那 1 笔交易。"
+                               "它再发出交易，等于有人从公开的公钥算出了 256 位私钥：不是小谜题，是比特币和以太坊共用的这条曲线被实际攻破。"
+                               "按你的原则：立刻暂停 BTC 买入；你在以太坊上发过交易的账户（池子里的 USDC）公钥都已公开，"
+                               "同样暴露，马上打开 Claude 核实这笔交易，商量怎么处理。",
+                               f"https://etherscan.io/address/{addr}"))
+            ns[name] = new
+
     bad = [f"#{n} {'转出中' if cs['puzzle'][str(n)] == 'pending' else '已被取走'}"
            for n in CANARY_PUZZLES if cs["puzzle"][str(n)] != "ok"]
     pz = ("谜题 " + "/".join(f"#{n}" for n in CANARY_PUZZLES) + " 都在") if not bad else "谜题 " + "、".join(bad)
     old_txt = (f"抽查老币 {len(CANARY_OLD)} 个没动" if not moved
                else f"抽查老币 {len(CANARY_OLD)} 个里 {len(moved)} 个被转出（第 {'、'.join(map(str, moved))} 块）")
-    return active, events, f"量子金丝雀：{pz} · {old_txt}"
+    if can.get("nick") is None:
+        nick_txt = "以太坊无主地址读取失败"
+    else:
+        nbad = [n for n in CANARY_NICK if ns.get(n, "ok") != "ok"]
+        nick_txt = (f"以太坊无主地址 {len(CANARY_NICK)} 个没动" if not nbad
+                    else "以太坊无主地址发出交易：" + "、".join(nbad))
+    return active, events, f"量子金丝雀：{pz} · {old_txt} · {nick_txt}"
 
 
 def summary(res, errs):
@@ -925,7 +993,7 @@ def main():
     elif args.test or first_run:
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
-             "标普 500 / QQQ / 比特币的买入档位，以及比特币的量子金丝雀（公钥公开的谜题地址和 2009–2010 年老币有没有被转出），"
+             "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
              "有异常会推送到这里。\n" + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
