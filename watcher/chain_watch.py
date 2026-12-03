@@ -27,6 +27,10 @@ MORPHO_VAULTS = {
     "gaunt": ("Morpho Gauntlet Prime", "0x8c106EEDAd96553e64287A5A6839c3Cc78afA3D0"),
 }
 POOL_NAMES = {"aave": "Aave V3", "comp": "Compound V3", **{k: v[0] for k, v in MORPHO_VAULTS.items()}}
+# Morpho V2 金库自己不放现金，钱都借在 Morpho Blue 的各个市场里。平时取款只会从"取款市场"
+# （liquidityAdapter + liquidityData 指定的那一个市场）拿钱，那里不够就报 insufficient liquidity；
+# 想从其他市场取，要先调用强制取款（forceDeallocate），按适配器设定的比例付罚金。
+MORPHO_BLUE = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"
 
 # USDe：Aave 上最大的一类稳定币抵押品（循环借贷借走的是 USDC），脱锚时 Aave USDC 池可能出坏账
 USDE_CURVE = "0x02950460E2b9529D0E00284A5fA2d7bDF3fA4d72"   # Curve USDe/USDC 池（coin0=USDe, coin1=USDC）
@@ -37,7 +41,7 @@ SUSDE = "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497"
 STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
                 "usdt": ("USDT", "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D")}
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
-               "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情"}
+               "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [
@@ -206,11 +210,41 @@ def read_comp():
     return out
 
 
-def read_morpho():
+def read_morpho_chain(vault):
+    """链上读 Morpho V2 金库：总额、份额价格、平时能取多少、强制取款最多能取多少。
+    （Morpho 接口的 liquidityUsd 和链上对不上：2026-12-03 接口说 Steakhouse 能取 1,048 万，
+    链上模拟取 140 万就报 insufficient liquidity。）"""
+    tvl = eth_call(vault, "0x01e1d114") / 1e6                                  # totalAssets()
+    share = eth_call(vault, "0x07a2d13a" + hex(10**18)[2:].rjust(64, "0")) / 1e6   # convertToAssets(1 份)
+    idle = balance_of(USDC, vault) / 1e6                                       # 金库里闲置的 USDC
+    adapter = "0x" + hex(eth_call(vault, "0xad468d11"))[2:].rjust(40, "0")     # liquidityAdapter()
+    ld = words(eth_call_raw(vault, "0x2e029228"))                              # liquidityData()：offset, 长度, 市场参数
+    liq_params = ld[2:7] if len(ld) >= 7 and ld[1] >= 160 else None
+    normal = force = 0.0
+    penalty = None
+    if int(adapter, 16):
+        penalty = eth_call(vault, "0x99e99183" + pad(adapter)) / 1e18          # forceDeallocatePenalty(adapter)
+        n = eth_call(adapter, "0xace48b45")                                    # marketIdsLength()
+        for i in range(n):
+            mid = eth_call_raw(adapter, "0x779a9683" + hex(i)[2:].rjust(64, "0"))[2:66]   # marketIds(i)
+            m = words(eth_call_raw(MORPHO_BLUE, "0x5c60e39a" + mid))           # market(id)
+            sup_assets, sup_shares, bor_assets = m[0], m[1], m[2]
+            if not sup_shares:
+                continue
+            pos_shares = words(eth_call_raw(MORPHO_BLUE, "0x93c52062" + mid + pad(adapter)))[0]   # position(id, adapter)
+            take = min(pos_shares * sup_assets // sup_shares, sup_assets - bor_assets) / 1e6
+            force += take
+            if liq_params and words(eth_call_raw(MORPHO_BLUE, "0x2c3c9157" + mid))[:5] == liq_params:   # idToMarketParams
+                normal = take
+    return {"tvl": tvl, "share": share, "liq": idle + normal, "liq_force": idle + force, "penalty": penalty}
+
+
+def read_morpho_api():
+    """Morpho 接口只用来读利率、排队中的配置变更和非主流抵押品（接口 2027-01-25 下线）。"""
     parts = []
     for key, (_, addr) in MORPHO_VAULTS.items():
         parts.append(
-            f'{key}: vaultV2ByAddress(address:"{addr}", chainId:1){{ totalAssetsUsd liquidityUsd sharePrice netApy '
+            f'{key}: vaultV2ByAddress(address:"{addr}", chainId:1){{ netApy '
             f'adapters{{ items{{ address }} }} pendingConfigs{{ items{{ functionName validAt txHash }} }} }}'
         )
     data = gql("{ " + " ".join(parts) + " }")
@@ -218,9 +252,6 @@ def read_morpho():
     for key in MORPHO_VAULTS:
         v = data[key]
         out[key] = {
-            "tvl": v["totalAssetsUsd"],
-            "liq": v["liquidityUsd"],
-            "share": v["sharePrice"],
             "apy": v.get("netApy"),
             "pending": [p for p in v["pendingConfigs"]["items"]],
             "unsafe": [],
@@ -336,11 +367,17 @@ def read_all():
             res[key] = fn()
         except Exception as e:
             errs[key] = str(e)
-    try:
-        res.update(read_morpho())
-    except Exception as e:
-        for key in MORPHO_VAULTS:
+    for key, (_, addr) in MORPHO_VAULTS.items():
+        try:
+            res[key] = read_morpho_chain(addr)
+        except Exception as e:
             errs[key] = str(e)
+    try:   # 接口读不到不影响链上的可取现金和坏账判断
+        for key, extra in read_morpho_api().items():
+            if key in res:
+                res[key].update(extra)
+    except Exception as e:
+        errs["morpho_api"] = str(e)
     return res, errs
 
 
@@ -383,10 +420,16 @@ def evaluate(res, errs, state, now):
         # 1) 可取现金比例
         ratio = liq / tvl if tvl else 0
         if ratio < LIQ_WARN:
-            lvl = "crit" if ratio < LIQ_CRIT else "warn"
-            active[f"liq:{key}"] = (lvl, f"{name} 可取现金只剩 {ratio:.1%}",
-                                    f"存款 {fmt_usd(tvl)}，现在能取出的只有 {fmt_usd(liq)}。"
-                                    "利用率接近 100% 时存款人会排队取不出钱。")
+            force = d.get("liq_force")
+            # Morpho：强制取款还能取到 5% 以上时只算"注意"（钱还在，只是平时的取款通道堵了）
+            lvl = "crit" if ratio < LIQ_CRIT and not (force and force / tvl >= LIQ_WARN) else "warn"
+            body = (f"存款 {fmt_usd(tvl)}，现在能取出的只有 {fmt_usd(liq)}。"
+                    "利用率接近 100% 时存款人会排队取不出钱。")
+            if force is not None and force > liq * 1.05 + 10_000:
+                pen = d.get("penalty") or 0
+                body += (f"金库的其他借贷市场还有 {fmt_usd(force - liq)} 可取，要用强制取款"
+                         f"（forceDeallocate，{'不收罚金' if pen == 0 else f'罚金 {pen:.2%}'}）。")
+            active[f"liq:{key}"] = (lvl, f"{name} 可取现金只剩 {ratio:.1%}", body)
 
         # 2) 存款快速流出
         h = hist.setdefault(key, [])
@@ -441,6 +484,13 @@ def evaluate(res, errs, state, now):
                            f"份额价格从 {last:.6f} 跌到 {sp:.6f}，通常表示金库出现了坏账损失。"))
         shares[key] = sp
 
+        # 4)、5) 来自 Morpho 接口；接口读不到时沿用上次的报警，不误报"已恢复"
+        if "pending" not in d:
+            prev = state.get("alerts", {}).get(f"unsafe:{key}")
+            if prev:
+                active[f"unsafe:{key}"] = (prev["level"], prev["title"], "Morpho 接口暂时读不到，沿用上次的判断。")
+            continue
+
         # 4) 借给了白名单外的抵押品
         if d["unsafe"]:
             items = "、".join(f"{c} {fmt_usd(u)}" for c, u in d["unsafe"])
@@ -458,6 +508,15 @@ def evaluate(res, errs, state, now):
             events.append(("warn", f"{name} 有排队中的配置变更",
                            "金库经理提交了：" + "；".join(lines) + "。可能是新增借贷市场或调整额度，建议看一眼。"))
         seen_pending[key] = sorted(ids)
+
+    if "morpho_api" in errs:
+        fails["morpho_api"] = fails.get("morpho_api", 0) + 1
+        if fails["morpho_api"] >= FAIL_LIMIT:
+            active["data:morpho_api"] = ("warn", "Morpho 接口读取失败",
+                                         f"已连续 {fails['morpho_api']} 次读不到。两个 Morpho 金库的利率、配置变更和抵押品"
+                                         "暂时看不到；可取现金和份额价格（坏账）是链上读的，照常监控。")
+    else:
+        fails["morpho_api"] = 0
 
     # 6) USDe 脱锚、Aave 上 USDe 循环借贷继续加码
     if "usde" in errs:
@@ -615,6 +674,8 @@ def summary(res, errs):
         d = res[key]
         ratio = d["liq"] / d["tvl"] if d["tvl"] else 0
         line = f"{name}：存款 {fmt_usd(d['tvl'])}，可取 {ratio:.0%}"
+        if d.get("liq_force") is not None and d["tvl"]:
+            line += f"（{fmt_usd(d['liq'])}；强制取款 {d['liq_force'] / d['tvl']:.0%}）"
         if d.get("util") is not None and d.get("kink"):
             line += f"，利用率 {d['util']:.0%}（拐点 {d['kink']:.0%}）"
         if d.get("apy") is not None:
