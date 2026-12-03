@@ -822,8 +822,10 @@ def evaluate_canary(can, cerr, state, now):
                                      f"已经 {fails['canary'] // 6} 小时读不到比特币链上数据，金丝雀提醒暂时失效。")
         return active, events, "量子金丝雀：读取失败"
     fails["canary"] = 0
-    pause = ("按你的原则：先暂停 BTC 买入，打开 Claude 核实去向和新闻；"
-             "以太坊上发过交易的账户（池子里的 USDC）公钥也是公开的，要一起考虑。")
+    # 2026-12-04 用户冷静时定的红灯预案
+    pause = ("按红灯预案：①停掉所有买入，也不要把 USDC 换成 BTC；"
+             "②一小时内把老账户里的存款凭证（Aave、Steakhouse、Compound）和 aWETH、ETH、LINK 直接转进保险箱地址，"
+             "不用先取出来，利息照拿，误报也几乎没有损失；③打开 Claude 核实；④BTC 不动。")
 
     for n, (addr, lvl) in CANARY_PUZZLES.items():
         p = can["puzzle"][n]
@@ -839,8 +841,8 @@ def evaluate_canary(can, cerr, state, now):
             else:
                 events.append(("warn", f"【黄灯】比特币谜题 #{n} {what}",
                                f"公钥公开、私钥 {n} 位，只比 2026 年 7 月被暴力破解的 #135 难约 6 倍，"
-                               "可能仍是有人堆算力解出来的。先打开 Claude 核实有没有人公开认领、用的什么方法；"
-                               "暂时不用改变买入计划。", CANARY_URL))
+                               "可能仍是有人堆算力解出来的。按黄灯预案：资金不动，打开 Claude 核实有没有人公开认领、"
+                               "用的什么方法；核实完之前先不执行 BTC 档位买入（最多 48 小时）。", CANARY_URL))
         cs["puzzle"][str(n)] = new
 
     for h, st in can["old"].items():
@@ -852,7 +854,8 @@ def evaluate_canary(can, cerr, state, now):
                            f"{tag}老币被转出：第 {h} 块挖矿奖励" + ("（还没确认）" if st == "pending" else ""),
                            "这 50 BTC 的公钥十几年来一直公开在链上，从没动过。要看去向：转进新地址后不动，"
                            "多半是持有人在自保；归集、打进交易所或卖出，可能是被盗。"
-                           + (pause if satoshi else "先打开 Claude 核实去向。"), CANARY_URL))
+                           + (pause if satoshi else "按黄灯预案：资金不动，打开 Claude 核实去向；"
+                                                    "核实完之前先不执行 BTC 档位买入（最多 48 小时）。"), CANARY_URL))
         cs["old"][str(h)] = st
     moved = sorted(int(h) for h, v in cs["old"].items() if v != "unspent")
     if len(moved) >= CANARY_OLD_MANY and not cs.get("many_sent"):
@@ -877,8 +880,8 @@ def evaluate_canary(can, cerr, state, now):
                 events.append(("crit", f"【红灯·铁证】以太坊 {name} 部署地址发出了交易" + ("（还没确认）" if new == "pending" else ""),
                                "这个地址是从随手挑的签名反推出来的，全世界没有人有它的私钥，链上只发过部署合约那 1 笔交易。"
                                "它再发出交易，等于有人从公开的公钥算出了 256 位私钥：不是小谜题，是比特币和以太坊共用的这条曲线被实际攻破。"
-                               "按你的原则：立刻暂停 BTC 买入；你在以太坊上发过交易的账户（池子里的 USDC）公钥都已公开，"
-                               "同样暴露，马上打开 Claude 核实这笔交易，商量怎么处理。",
+                               "你在以太坊上发过交易的账户公钥都已公开，同样暴露。" + pause +
+                               "这一条是铁证：核实这笔交易后直接进第 5 步，从保险箱分批取出、换成法币。",
                                f"https://etherscan.io/address/{addr}"))
             ns[name] = new
 
