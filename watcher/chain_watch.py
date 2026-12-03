@@ -83,7 +83,7 @@ BUY_TIERS = {
     "qqq": {"name": "QQQ", "unit": "QQQ", "peak": 759.66, "peak_date": "2026-10-06",
             "dd": [30, 35, 40, 45, 55], "pct": [20, 20, 20, 20, 20], "fear_n": 1},
     "btc": {"name": "比特币", "unit": "BTC", "peak": 126198, "peak_date": "2025-10-06",
-            "dd": [60, 65, 70, 75, 80], "pct": [20, 20, 20, 20, 20], "fear_n": 2},
+            "dd": [65, 70, 75, 80, 85], "pct": [20, 20, 20, 20, 20], "fear_n": 2},   # 2026-12-03 从 60% 起改成 65% 起
 }
 US_FEAR_VIX, US_FEAR_FG = 30, 25         # 美股恐慌确认：VIX ≥ 30 或 CNN 恐惧贪婪 ≤ 25
 BTC_FEAR_MAX = 20                        # 比特币前两档：加密恐惧贪婪 ≤ 20
@@ -609,6 +609,8 @@ def evaluate_market(mkt, merrs, state, now):
         m = mkt[key]
         price = m["price"]
         s = tiers.setdefault(key, {"peak": cfg["peak"], "hit": {}, "near": None})
+        if s.get("dd") != cfg["dd"]:   # 档位改过：旧的"已提醒"记录按序号对不上了，清掉重来
+            s.update(hit={}, near=None, dd=list(cfg["dd"]))
         if price > s["peak"]:   # 创新高：开始新一轮，档位按新高重算
             s.update(peak=price, hit={}, near=None)
         dd = (1 - price / s["peak"]) * 100
