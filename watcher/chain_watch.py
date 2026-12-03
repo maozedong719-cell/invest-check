@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚、Compound 新的链上提案、
-Aave/Compound 利用率越过利率拐点、存款利率突变，以及标普 500 / QQQ / 比特币跌到买入档位）。
+Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
+以及比特币椭圆曲线密码的"量子金丝雀"：公钥公开的谜题地址和 2009–2010 年老币有没有被转走）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -41,7 +42,8 @@ SUSDE = "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497"
 STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
                 "usdt": ("USDT", "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D")}
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
-               "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口"}
+               "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
+               "canary": "量子金丝雀"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [
@@ -95,6 +97,58 @@ CNN_HEADERS = {"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
                              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
                "origin": "https://edition.cnn.com", "referer": "https://edition.cnn.com/",
                "accept": "application/json, text/plain, */*"}
+
+# ---------- 量子金丝雀：有人能从公钥算出私钥时，最先会被取走的比特币 ----------
+BTC_APIS = ["https://mempool.space/api", "https://blockstream.info/api"]
+# 2015 年"比特币谜题"：创建者 2019 年故意公开了这些地址的公钥，私钥位数 = 编号（比特币正常是 256 位），只差算力。
+# #135 在 2026-07-28 被暴力破解取走 13.5 BTC；#140 只难约 6 倍，被取走算黄灯；#145 起靠公开算力算不出来，被取走算红灯。
+CANARY_PUZZLES = {
+    140: ("1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo", "warn"),
+    145: ("19GpszRNUej5yYqxXoLnbZWKew3KdVLkXg", "crit"),
+    150: ("1MUJSJYtGPVGkBCTqGspnxyHahpt5Te8jy", "crit"),
+    160: ("1NBC8uXJy1GiJ6drkiZa1WuKn51ps7EPTv", "crit"),
+}
+CANARY_GONE_BTC = 1.0          # 余额掉到 1 BTC 以下 = 已被取走（地址偶尔会收到零钱）
+# 2009–2010 年区块的挖矿奖励（P2PK，公钥一直公开在链上），2026-12-03 核实全部没动过；第 20 块以内基本是中本聪的
+CANARY_OLD = [
+    (1, "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098"),
+    (2, "9b0fc92260312ce44e74ef369f5c66bbb85848f2eddd5a7a1cde251e54ccfdd5"),
+    (3, "999e1c837c76a1b7fbb7e57baf87b309960f5ffefbf2a9b95dd890602272f644"),
+    (4, "df2b060fa2e5e9c8ed5eaf6a45c13753ec8c63282b2688322eba40cd98ea067a"),
+    (5, "63522845d294ee9b0188ae5cac91bf389a0c3723f084ca1025e7d9cdfe481ce1"),
+    (6, "20251a76e64e920e58291a30d4b212939aae976baca40e70818ceaa596fb9d37"),
+    (7, "8aa673bc752f2851fd645d6a0a92917e967083007d9c1684f9423b100540673f"),
+    (8, "a6f7f1c0dad0f2eb6b13c4f33de664b1b0e9f22efad5994a6d5b6086d85e85e3"),
+    (10, "d3ad39fa52a89997ac7381c95eeffeaf40b66af7a57e9eba144be0a175a12b11"),
+    (11, "f8325d8f7fa5d658ea143629288d0530d2710dc9193ddc067439de803c37066e"),
+    (12, "3b96bb7e197ef276b85131afd4a09c059cc368133a26ca04ebffb0ab4f75c8b8"),
+    (13, "9962d5c704ec27243364cbe9d384808feeac1c15c35ac790dffd1e929829b271"),
+    (14, "e1afd89295b68bc5247fe0ca2885dd4b8818d7ce430faa615067d7bab8640156"),
+    (15, "50748b7a193a0b23f1e9494b51131d2f954cc6cf4792bacc69d207d16002080d"),
+    (16, "e79fc1dad370e628614702f048edc8e98829cf8ea8f6615db19f992b1be92e44"),
+    (17, "a3e0b7558e67f5cadd4a3166912cbf6f930044124358ef3a9afd885ac391625d"),
+    (18, "f925f26deb2dc4696be8782ab7ad9493d04721b28ee69a09d7dfca51b863ca23"),
+    (19, "9b9e461221e5284f3bfe5656efdc8c7cc633b2f1beef54a86316bf2ae3a3e230"),
+    (20, "ee1afca2d1130676503a6db5d6a77075b2bf71382cfdf99231f89717b5257b5b"),
+    (100, "2d05f0c9c3e1c226e63b5fac240137687544cf631cd616fd34fd188fc9020866"),
+    (500, "04857418393e77f8060291bc2faaac30facefbfcd50f1f64df4e2dc2b5f57ecf"),
+    (1000, "fe28050b93faea61fa88c4c630f0e1f0a1c24d0082dd0e10d369e13212128f33"),
+    (2000, "10f072e631081ad6bcddeabb90bc34d787fe7d7116fe0298ff26c50c5e21bfea"),
+    (3000, "1ab497c1cd367e115bf7a7c22c7f7ac870841d6c44a90214af12aed2258df97f"),
+    (5000, "b0e585927e1737d07bd8157a2ba9f7615ef8ecd2af6d03523e51b4d23e134b6a"),
+    (10000, "9c397f783042029888ec02f0a461cfa2cc8e3c7897f476e338720a2a86731c60"),
+    (15000, "e8a78e321bdec35d7eab84706eb0fb07f55f89e424a9bf4e6723f2fae8ef7431"),
+    (20000, "01f8255cad4f0060170f5cca22a5e0ca99fa62b3d26b89a34ac3100d876d14a4"),
+    (30000, "37be054a52112c5f8d2c06d965813a63cc8bd1598133836aec883914c5cf14a7"),
+    (40000, "5337f888d7ad3760933c5766186188bdcf6c6dec0270a352f23451afda835ecd"),
+    (45000, "456c8415a423176b0c3f537b80cc88f655b3000a35aaf4d3e0dad5e6d0ab0928"),
+    (54000, "683baee6f74b0e7d936e50901bf416d14b3dfc40985f2375f5e06546ebca3ca8"),
+]
+CANARY_SATOSHI_MAX = 20        # 第 20 块以内的老币一动就算红灯
+CANARY_OLD_PER_RUN = 8         # 每轮轮流查 8 个老币（32 个 40 分钟查一遍），少占公共接口
+CANARY_OLD_MANY = 3            # 抽查的老币累计有 3 个被转走就算红灯
+CANARY_FAIL_LIMIT = 36         # 比特币接口连续 6 小时读不到才提醒
+CANARY_URL = "https://maozedong719-cell.github.io/invest-check/#btc"
 
 HK = dt.timezone(dt.timedelta(hours=8))
 
@@ -349,6 +403,33 @@ def read_market():
     except Exception as e:
         errs["btc"] = str(e)
     return res, errs
+
+
+def btc_api(path):
+    last = None
+    for base in BTC_APIS:
+        try:
+            return get_json(base + path, timeout=15)
+        except Exception as e:
+            last = e
+    raise RuntimeError(f"比特币接口都读不到：{str(last)[:120]}")
+
+
+def read_canary(now):
+    """量子金丝雀：谜题地址余额（含内存池里待确认的转出），老币每轮轮流查一部分。"""
+    out = {"puzzle": {}, "old": {}}
+    for n, (addr, _) in CANARY_PUZZLES.items():
+        d = btc_api(f"/address/{addr}")
+        cs, ms = d["chain_stats"], d["mempool_stats"]
+        out["puzzle"][n] = {"bal": (cs["funded_txo_sum"] - cs["spent_txo_sum"]) / 1e8,
+                            "pending": ms["spent_txo_count"] > 0}
+    k = len(CANARY_OLD)
+    start = (now // 600 * CANARY_OLD_PER_RUN) % k
+    for j in range(CANARY_OLD_PER_RUN):
+        h, txid = CANARY_OLD[(start + j) % k]
+        o = btc_api(f"/tx/{txid}/outspend/0")
+        out["old"][h] = ("spent" if o.get("status", {}).get("confirmed") else "pending") if o.get("spent") else "unspent"
+    return out
 
 
 def read_all():
@@ -667,6 +748,68 @@ def evaluate_market(mkt, merrs, state, now):
     return active, events, "买入档位：" + " · ".join(parts)
 
 
+CANARY_RANK = {"ok": 0, "unspent": 0, "pending": 1, "gone": 2, "spent": 2}
+
+
+def evaluate_canary(can, cerr, state, now):
+    """量子金丝雀。返回 (持续性异常, 一次性事件, 摘要一行)。只在状态变坏时推一次。"""
+    active, events = {}, []
+    fails = state.setdefault("fail", {})
+    cs = state.setdefault("canary", {"puzzle": {}, "old": {}})
+    if cerr:
+        fails["canary"] = fails.get("canary", 0) + 1
+        if fails["canary"] >= CANARY_FAIL_LIMIT:
+            active["data:canary"] = ("warn", "量子金丝雀读取失败",
+                                     f"已经 {fails['canary'] // 6} 小时读不到比特币链上数据，金丝雀提醒暂时失效。")
+        return active, events, "量子金丝雀：读取失败"
+    fails["canary"] = 0
+    pause = ("按你的原则：先暂停 BTC 买入，打开 Claude 核实去向和新闻；"
+             "以太坊上发过交易的账户（池子里的 USDC）公钥也是公开的，要一起考虑。")
+
+    for n, (addr, lvl) in CANARY_PUZZLES.items():
+        p = can["puzzle"][n]
+        new = "gone" if p["bal"] < CANARY_GONE_BTC else ("pending" if p["pending"] else "ok")
+        old = cs["puzzle"].get(str(n), "ok")
+        if CANARY_RANK[new] > CANARY_RANK[old]:
+            what = "正在被转出（还没确认）" if new == "pending" else "已被取走"
+            if lvl == "crit":
+                events.append(("crit", f"【红灯】比特币谜题 #{n} {what}",
+                               f"这个地址的公钥 2019 年就公开了，私钥只有 {n} 位（比特币正常是 256 位），"
+                               "靠现在公开的算力算不出来。被取走，说明可能有人掌握了破解椭圆曲线的新方法。" + pause,
+                               CANARY_URL))
+            else:
+                events.append(("warn", f"【黄灯】比特币谜题 #{n} {what}",
+                               f"公钥公开、私钥 {n} 位，只比 2026 年 7 月被暴力破解的 #135 难约 6 倍，"
+                               "可能仍是有人堆算力解出来的。先打开 Claude 核实有没有人公开认领、用的什么方法；"
+                               "暂时不用改变买入计划。", CANARY_URL))
+        cs["puzzle"][str(n)] = new
+
+    for h, st in can["old"].items():
+        old = cs["old"].get(str(h), "unspent")
+        if CANARY_RANK[st] > CANARY_RANK[old]:
+            satoshi = h <= CANARY_SATOSHI_MAX
+            tag = "【红灯】中本聪的" if satoshi else "【注意】2009–2010 年的"
+            events.append(("crit" if satoshi else "warn",
+                           f"{tag}老币被转出：第 {h} 块挖矿奖励" + ("（还没确认）" if st == "pending" else ""),
+                           "这 50 BTC 的公钥十几年来一直公开在链上，从没动过。要看去向：转进新地址后不动，"
+                           "多半是持有人在自保；归集、打进交易所或卖出，可能是被盗。"
+                           + (pause if satoshi else "先打开 Claude 核实去向。"), CANARY_URL))
+        cs["old"][str(h)] = st
+    moved = sorted(int(h) for h, v in cs["old"].items() if v != "unspent")
+    if len(moved) >= CANARY_OLD_MANY and not cs.get("many_sent"):
+        events.append(("crit", f"【红灯】抽查的 2009–2010 年老币已有 {len(moved)} 个被转出",
+                       f"被转出的是第 {'、'.join(map(str, moved))} 块的挖矿奖励。一个两个可能是持有人自保，"
+                       "成批出现就要当作椭圆曲线可能被攻破来处理。" + pause, CANARY_URL))
+        cs["many_sent"] = True
+
+    bad = [f"#{n} {'转出中' if cs['puzzle'][str(n)] == 'pending' else '已被取走'}"
+           for n in CANARY_PUZZLES if cs["puzzle"][str(n)] != "ok"]
+    pz = ("谜题 " + "/".join(f"#{n}" for n in CANARY_PUZZLES) + " 都在") if not bad else "谜题 " + "、".join(bad)
+    old_txt = (f"抽查老币 {len(CANARY_OLD)} 个没动" if not moved
+               else f"抽查老币 {len(CANARY_OLD)} 个里 {len(moved)} 个被转出（第 {'、'.join(map(str, moved))} 块）")
+    return active, events, f"量子金丝雀：{pz} · {old_txt}"
+
+
 def summary(res, errs):
     lines = []
     for key, name in POOL_NAMES.items():
@@ -765,7 +908,15 @@ def main():
     m_active, m_events, m_line = evaluate_market(mkt, merrs, state, now)
     active.update(m_active)
     events += m_events
-    text = summary(res, errs) + "\n" + m_line
+    try:
+        can, cerr = read_canary(now), None
+    except Exception as e:
+        can, cerr = None, str(e)[:200]
+        print("量子金丝雀读取失败：", cerr)
+    c_active, c_events, c_line = evaluate_canary(can, cerr, state, now)
+    active.update(c_active)
+    events += c_events
+    text = summary(res, errs) + "\n" + m_line + "\n" + c_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -773,8 +924,9 @@ def main():
              "这是一条测试，用来确认这个级别的通知会不会响铃和弹出。\n" + text, args.dry_run)
     elif args.test or first_run:
         push("info", "盯链机器人已连接" if first_run else "测试推送",
-             "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案，"
-             "以及标普 500 / QQQ / 比特币的买入档位，有异常会推送到这里。\n" + text, args.dry_run)
+             "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
+             "标普 500 / QQQ / 比特币的买入档位，以及比特币的量子金丝雀（公钥公开的谜题地址和 2009–2010 年老币有没有被转出），"
+             "有异常会推送到这里。\n" + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
     for aid, (lvl, title, body) in active.items():
