@@ -2,7 +2,7 @@
 """USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚、Compound 新的链上提案、
 Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
 以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易；
-还有 NIST 有没有发布新的密码淘汰时间表）。
+还有 NIST 有没有发布新的密码淘汰时间表，以及以太坊上的 USDC 合约有没有被暂停、升级或换管理员）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -46,7 +46,8 @@ STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
                 "usdt": ("USDT", "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D")}
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
-               "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视"}
+               "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视",
+               "usdcadmin": "USDC 合约"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -200,6 +201,30 @@ NIST_SOURCES = {   # 名字, 网址, 要盯的链接（None = RSS，只看和密
     "sp131a": ("SP 800-131A 第 3 版（算法过渡规定）", "https://csrc.nist.gov/pubs/sp/800/131/a/r3/ipd",
                r"/pubs/sp/800/131/a/[^\"#?]+"),
 }
+
+# ---------- USDC 合约的管理权限 ----------
+# 2026-12-05 加：以太坊上 453.6 亿 USDC 的升级权限在一个公钥已公开的普通账户里，椭圆曲线被攻破时它是最值钱的目标。
+# 每轮读暂停状态、实现合约、升级权限和各管理角色，和下面 12/05 链上读到的基线比，换了就推送。两个节点结果一致才算数。
+USDC_ROLE_SEL = {"owner": "0x8da5cb5b", "pauser": "0x9fd0506d", "masterMinter": "0x35d99f35",
+                 "blacklister": "0xbd102430"}
+USDC_SLOTS = {   # USDC 用的 ZeppelinOS 代理把升级权限和实现合约地址存在这两个固定位置
+    "admin": "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b",
+    "impl": "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3",
+}
+USDC_KNOWN = {   # 2026-12-05 链上读到的（公钥已公开 = 这个账户发过交易）
+    "impl": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd",
+    "admin": "0x807a96288a1a408dbc13de2b1d087d10356395d2",         # 普通账户，发过 3 笔，公钥已公开
+    "owner": "0xfcb19e6a322b27c06842a71e8c725399f049ae3a",         # 普通账户，发过 6 笔
+    "masterMinter": "0xe982615d461dd5cd06575bbea87624fda4e3de17",  # 合约
+    "mmOwner": "0xc1d9fe41d19dd52cb3ae5d1d3b0030b5d498c704",       # 普通账户，发过 57 笔
+    "pauser": "0x4914f61d25e5c567143774b76edbf4d5109a8566",        # 普通账户，从没发过交易，公钥没公开
+    "blacklister": "0x0a06be16275b95a7d2567fbdae118b36c7da78f9",   # 普通账户，发过 788 笔
+}
+USDC_PAUSER_NONCE = 0
+USDC_ROLE_NAMES = {"impl": "合约代码", "admin": "升级权限（代理管理员）", "owner": "总管理员（owner，能换掉其他角色）",
+                   "masterMinter": "铸币管理合约", "mmOwner": "铸币管理合约的管理员", "pauser": "暂停键",
+                   "blacklister": "黑名单管理员"}
+USDC_ADMIN_FAIL_LIMIT = 36       # 连续 6 小时读不到才提醒
 
 HK = dt.timezone(dt.timedelta(hours=8))
 
@@ -552,6 +577,67 @@ def read_nist():
         except Exception as e:
             errs[key] = str(e)[:120]
     return out, errs
+
+
+def batch_agree(calls):
+    """同一批请求问两个节点，两边结果完全一致才算数，防止单个节点出错造成误报。"""
+    got, last = [], None
+    for rpc in RPCS:
+        try:
+            m = {x["id"]: x.get("result") for x in post_json(rpc, calls)}
+            if len(m) == len(calls) and all(v not in (None, "0x") for v in m.values()):
+                got.append([m[c["id"]] for c in calls])
+                if len(got) == 2:
+                    break
+            else:
+                last = "返回不完整"
+        except Exception as e:
+            last = e
+    if len(got) < 2:
+        raise RuntimeError(f"凑不齐两个节点：{str(last)[:120]}")
+    if got[0] != got[1]:
+        raise RuntimeError("两个节点的结果不一致（可能刚好在出块），下一轮再看")
+    return got[0]
+
+
+def read_usdc_admin():
+    """USDC 合约：暂停状态、实现合约、升级权限、各管理角色、暂停键发过几笔交易。"""
+    def rq(i, method, params):
+        return {"jsonrpc": "2.0", "id": i, "method": method, "params": params}
+    calls = [rq(0, "eth_call", [{"to": USDC, "data": "0x5c975abb"}, "latest"])]   # paused()
+    calls += [rq(len(calls) + i, "eth_call", [{"to": USDC, "data": sel}, "latest"])
+              for i, sel in enumerate(USDC_ROLE_SEL.values())]
+    calls += [rq(len(calls) + i, "eth_getStorageAt", [USDC, slot, "latest"]) for i, slot in enumerate(USDC_SLOTS.values())]
+    r = batch_agree(calls)
+    out = {"paused": int(r[0], 16) != 0}
+    for k, v in zip(list(USDC_ROLE_SEL) + list(USDC_SLOTS), r[1:]):
+        out[k] = "0x" + v[-40:].lower()
+    r2 = batch_agree([rq(0, "eth_call", [{"to": out["masterMinter"], "data": "0x8da5cb5b"}, "latest"]),   # owner()
+                      rq(1, "eth_getTransactionCount", [out["pauser"], "latest"])])
+    out["mmOwner"] = "0x" + r2[0][-40:].lower()
+    out["pauser_nonce"] = int(r2[1], 16)
+    return out
+
+
+def addr_kind(a):
+    """新地址是什么：合约，还是普通账户（发没发过交易 = 公钥公没公开）。"""
+    try:
+        for rpc in RPCS:
+            try:
+                r = {x["id"]: x["result"] for x in post_json(rpc, [
+                    {"jsonrpc": "2.0", "id": 0, "method": "eth_getCode", "params": [a, "latest"]},
+                    {"jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionCount", "params": [a, "latest"]}])}
+                break
+            except Exception:
+                continue
+        else:
+            raise RuntimeError
+        if r[0] not in (None, "0x"):
+            return "合约（可能是多签或要求抗量子签名的合约）"
+        n = int(r[1], 16)
+        return f"普通账户，发过 {n} 笔交易，公钥已公开" if n else "普通账户，从没发过交易，公钥没公开"
+    except Exception:
+        return "类型没读到"
 
 
 def read_all():
@@ -1035,6 +1121,75 @@ def evaluate_nist(data, errs, state, now):
     return active, events, line
 
 
+def short(a):
+    return a[:6] + "…" + a[-4:]
+
+
+USDC_PAUSED = ("crit", "以太坊上的 USDC 被暂停了",
+               "现在所有 USDC 的转账和池子存取都停了，你池子里的 USDC 暂时取不出来。"
+               "暂停键的公钥之前从没公开过，所以大概率是 Circle 自己按的（应对攻击、执行监管命令，或者合约出了问题）。"
+               "Circle 恢复时多半按暂停前的快照处理，所以：①不要在 DEX 上低价卖 USDC 或存款凭证；"
+               "②存款凭证（aEthUSDC、Steakhouse 份额、cUSDCv3）转账不经过 USDC 合约，一般仍然能转，除非协议自己也暂停了；"
+               "③打开 Claude 核实 Circle 的公告和原因；④如果原因是椭圆曲线被攻破，按红灯预案把存款凭证、ETH、LINK 转进保险箱。")
+
+
+def evaluate_usdc_admin(d, err, state, now):
+    """USDC 合约的暂停和管理权限。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events = {}, []
+    fails = state.setdefault("fail", {})
+    st = state.setdefault("usdc_admin", {})
+    if err:
+        fails["usdcadmin"] = fails.get("usdcadmin", 0) + 1
+        print("USDC 合约读取失败：", err)
+        if st.get("paused"):   # 读不到时保留"已暂停"，免得误发"已恢复正常"
+            active["paused:usdcadmin"] = USDC_PAUSED
+        if fails["usdcadmin"] >= USDC_ADMIN_FAIL_LIMIT:
+            active["data:usdcadmin"] = ("warn", "USDC 合约监视读取失败",
+                                        f"已经 {fails['usdcadmin'] // 6} 小时读不到以太坊节点，"
+                                        "USDC 被暂停、被升级、换管理员的提醒暂时失效。")
+        return active, events, "USDC 合约：读取失败"
+    fails["usdcadmin"] = 0
+    roles = st.setdefault("roles", dict(USDC_KNOWN))
+    link = f"https://etherscan.io/address/{USDC}"
+    for k, name in USDC_ROLE_NAMES.items():
+        new, old = d[k], roles.get(k, USDC_KNOWN[k])
+        if new == old:
+            continue
+        if k == "impl":
+            events.append(("warn", "USDC 合约的代码被升级了",
+                           f"以太坊上 USDC 的实现合约从 {short(old)} 换成了 {short(new)}，Circle 平时几年才升级一次。"
+                           "两种可能：Circle 正常升级或在做抗量子迁移；或者升级权限被盗——这把钥匙在一个公钥已公开的普通账户里，"
+                           "椭圆曲线被攻破时它是最值钱的目标。打开 Claude 核实 Circle 有没有公告、新合约在 Etherscan 上有没有公开源码。"
+                           "核实前资金不动，也不要在 DEX 上低价卖 USDC 或存款凭证。",
+                           f"https://etherscan.io/address/{new}#code"))
+        elif k in ("admin", "owner"):
+            events.append(("warn", f"USDC 的{name}换了",
+                           f"{short(old)} → {short(new)}（新地址：{addr_kind(new)}）。"
+                           "换到合约，或换到从没发过交易的新地址，多半是 Circle 在保护这把钥匙（好信号，可能是抗量子迁移的第一步）；"
+                           "如果 Circle 没有公告，又同时出现合约升级或暂停，就要当作可能被盗。打开 Claude 核实，核实前资金不动。",
+                           link))
+        else:
+            events.append(("info", f"USDC 的{name}换了",
+                           f"{short(old)} → {short(new)}（新地址：{addr_kind(new)}）。一般是 Circle 的日常调整；"
+                           "如果几个管理角色在几天内一起换，可能是在做抗量子迁移，值得让 Claude 看一下。", link))
+        roles[k] = new
+    pn = st.setdefault("pauser_nonce", {"addr": USDC_KNOWN["pauser"], "n": USDC_PAUSER_NONCE})
+    if pn["addr"] == d["pauser"] and d["pauser_nonce"] > pn["n"] and not d["paused"]:
+        events.append(("info", "USDC 的暂停键发出了交易",
+                       f"暂停键 {short(d['pauser'])} 以前发过 {pn['n']} 笔交易，现在是 {d['pauser_nonce']} 笔，"
+                       "但 USDC 没有处于暂停状态。可能是 Circle 暂停后马上又恢复了，也可能在测试或换钥匙；"
+                       "这把钥匙的公钥从此公开。打开 Claude 看一下这笔交易。",
+                       f"https://etherscan.io/address/{d['pauser']}"))
+    st["pauser_nonce"] = {"addr": d["pauser"], "n": d["pauser_nonce"]}
+    st["paused"] = d["paused"]
+    if d["paused"]:
+        active["paused:usdcadmin"] = USDC_PAUSED
+    changed = [USDC_ROLE_NAMES[k] for k in USDC_ROLE_NAMES if d[k] != USDC_KNOWN[k]]
+    role_txt = "升级权限、代码和各管理角色和 12/05 一样" if not changed else "和 12/05 相比换过：" + "、".join(changed)
+    pz_txt = "暂停键还没用过" if d["pauser_nonce"] == 0 else f"暂停键发过 {d['pauser_nonce']} 笔交易"
+    return active, events, f"USDC 合约：{'已被暂停' if d['paused'] else '没暂停'}，{role_txt}，{pz_txt}"
+
+
 def summary(res, errs):
     lines = []
     for key, name in POOL_NAMES.items():
@@ -1148,7 +1303,14 @@ def main():
     n_active, n_events, n_line = evaluate_nist(ndata, nerrs, state, now)
     active.update(n_active)
     events += n_events
-    text = summary(res, errs) + "\n" + m_line + "\n" + c_line + "\n" + n_line
+    try:
+        ua, uerr = read_usdc_admin(), None
+    except Exception as e:
+        ua, uerr = None, str(e)[:200]
+    u_active, u_events, u_line = evaluate_usdc_admin(ua, uerr, state, now)
+    active.update(u_active)
+    events += u_events
+    text = summary(res, errs) + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1158,7 +1320,8 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "以及 NIST 有没有发布新的密码淘汰时间表，有异常会推送到这里。\n" + text, args.dry_run)
+             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停或换管理员，有异常会推送到这里。\n"
+             + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
     for aid, (lvl, title, body) in active.items():
