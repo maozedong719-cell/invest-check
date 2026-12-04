@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚、Compound 新的链上提案、
 Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
-以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易）。
+以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易；
+还有 NIST 有没有发布新的密码淘汰时间表）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -10,9 +11,11 @@ Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQ
 """
 import argparse
 import datetime as dt
+import html
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -43,7 +46,7 @@ STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
                 "usdt": ("USDT", "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D")}
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
-               "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀"}
+               "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -183,6 +186,20 @@ CANARY_OLD_MANY = 3            # 抽查的老币累计有 3 个被转走就算�
 CANARY_FAIL_LIMIT = 36         # 比特币接口连续 6 小时读不到才提醒
 CANARY_URL = "https://maozedong719-cell.github.io/invest-check/#btc"
 
+# ---------- NIST：新的密码淘汰时间表 ----------
+# 2026-12-03 NIST 声明"即将发布更激进的淘汰时间表"。每小时看一次下面几个页面，出现新文件、新版本或新的规划说明就推送。
+NIST_EVERY = 3600                # 每小时查一次，少占 NIST 的网站
+NIST_FAIL_HOURS = 24             # 某个页面连续 24 次（约 1 天）读不到才提醒
+NIST_NEWS_KW = re.compile(r"post-quantum|cryptograph|encryption|deprecat|8547|elliptic|ecdsa|\bpqc\b|"
+                          r"quantum-(?:vulnerable|resistant|safe)", re.I)
+NIST_SOURCES = {   # 名字, 网址, 要盯的链接（None = RSS，只看和密码有关的新闻）
+    "pqc": ("NIST 抗量子专页", "https://www.nist.gov/pqc", r"/pqc/[^\"#?]+"),
+    "news": ("NIST 新闻", "https://www.nist.gov/news-events/news/rss.xml", None),
+    "ir8547": ("IR 8547（现行的淘汰时间表）", "https://csrc.nist.gov/pubs/ir/8547/final", r"/pubs/ir/8547/[^\"#?]+"),
+    "sp131a": ("SP 800-131A 第 3 版（算法过渡规定）", "https://csrc.nist.gov/pubs/sp/800/131/a/r3/ipd",
+               r"/pubs/sp/800/131/a/[^\"#?]+"),
+}
+
 HK = dt.timezone(dt.timedelta(hours=8))
 
 
@@ -228,6 +245,16 @@ def get_json(url, headers=None, timeout=12):
     req = urllib.request.Request(url, headers=headers or {"user-agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def get_text(url, timeout=15):
+    req = urllib.request.Request(url, headers={"user-agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def strip_tags(s):
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", s)).split())
 
 
 def first_ok(*fns):
@@ -491,6 +518,39 @@ def read_canary(now):
         o = btc_api(f"/tx/{txid}/outspend/0")
         out["old"][h] = ("spent" if o.get("status", {}).get("confirmed") else "pending") if o.get("spent") else "unspent"
     return out
+
+
+def read_nist():
+    """NIST 几个页面上要盯的条目。返回 ({来源: {条目 id: 说明}}, {来源: 错误})。"""
+    out, errs = {}, {}
+    for key, (name, url, pat) in NIST_SOURCES.items():
+        try:
+            h = get_text(url)
+            items = {}
+            if pat is None:   # RSS：只看和密码有关的新闻
+                if "<rss" not in h:
+                    raise RuntimeError("读到的不是 RSS")
+                for it in re.findall(r"<item>(.*?)</item>", h, re.S):
+                    t = re.search(r"<title>(.*?)</title>", it, re.S)
+                    l = re.search(r"<link>(.*?)</link>", it, re.S)
+                    if t and l and NIST_NEWS_KW.search(t.group(1)):
+                        items[l.group(1).strip()] = strip_tags(t.group(1))
+            else:
+                host = "https://" + url.split("/")[2]
+                for u, t in re.findall(r'<a[^>]+href="(?:https://(?:www|csrc)\.nist\.gov)?(' + pat + r')"[^>]*>(.*?)</a>',
+                                       h, re.S):
+                    items.setdefault(host + u, strip_tags(t) or u)
+                text = strip_tags(h)
+                for d in re.findall(r"Planning Note \(\s*([\d/]+)\s*\)", text):
+                    items["note:" + d] = f"新的规划说明（{d}）"
+                if "superseded by" in text.lower():
+                    items["superseded"] = "这份文件已被新版本取代"
+                if not items:   # 页面改版或被拦截：当作读取失败，免得之后把旧内容当新的推送
+                    raise RuntimeError("页面上没找到要盯的内容")
+            out[key] = items
+        except Exception as e:
+            errs[key] = str(e)[:120]
+    return out, errs
 
 
 def read_all():
@@ -934,6 +994,46 @@ def evaluate_canary(can, cerr, state, now):
     return active, events, f"量子金丝雀：{pz} · {old_txt} · {nick_txt}"
 
 
+def evaluate_nist(data, errs, state, now):
+    """NIST 新文件。data 为 None 表示这一轮没到检查时间。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    st = state.setdefault("nist", {})
+    seen = st.setdefault("seen", {})
+    fails = st.setdefault("fail", {})
+    active, events = {}, []
+    if data is not None:
+        st["last"] = now
+        for key, (name, url, _) in NIST_SOURCES.items():
+            if key in errs:
+                fails[key] = fails.get(key, 0) + 1
+                print(f"{name} 读取失败：", errs[key])
+                continue
+            fails[key] = 0
+            items = data.get(key, {})
+            if key not in seen:   # 第一次：只记下现有的，不推送
+                seen[key] = sorted(items)
+                continue
+            new = [i for i in items if i not in seen[key]]
+            if not new:
+                continue
+            seen[key] = sorted(set(seen[key]) | set(new))
+            labels = "；".join(items[i] for i in new[:3]) + ("等" if len(new) > 3 else "")
+            link = next((i for i in new if i.startswith("http")), url)
+            events.append(("warn", f"NIST 有新动静：{name}",
+                           f"{labels}。可能就是 12/03 声明里说的\"更激进的淘汰时间表\"。打开 Claude 核实：256 位椭圆曲线改到哪一年、"
+                           f"有没有点名比特币和以太坊用的 secp256k1。按预案只核实、不动钱；BTC 根基开关现在是{gate_txt(BTC_GATE['frac'])}。",
+                           link))
+    bad = [NIST_SOURCES[k][0] for k, n in fails.items() if k in NIST_SOURCES and n >= NIST_FAIL_HOURS]
+    if bad:
+        active["data:nist"] = ("warn", "NIST 页面读取失败",
+                               f"已经超过 1 天读不到：{'、'.join(bad)}。NIST 新时间表的提醒暂时失效，请让 Claude 帮你看一下。")
+    last = st.get("last")
+    when = dt.datetime.fromtimestamp(last, HK).strftime("%m-%d %H:%M") if last else "还没查过"
+    failing = [NIST_SOURCES[k][0] for k, n in fails.items() if k in NIST_SOURCES and n > 0]
+    line = f"NIST 新时间表监视：{len(NIST_SOURCES)} 个页面，上次检查 {when}（香港时间）" + (
+        f"，这次读取失败：{'、'.join(failing)}" if failing else "，没有新文件")
+    return active, events, line
+
+
 def summary(res, errs):
     lines = []
     for key, name in POOL_NAMES.items():
@@ -1040,7 +1140,14 @@ def main():
     c_active, c_events, c_line = evaluate_canary(can, cerr, state, now)
     active.update(c_active)
     events += c_events
-    text = summary(res, errs) + "\n" + m_line + "\n" + c_line
+    if now - state.get("nist", {}).get("last", 0) >= NIST_EVERY:
+        ndata, nerrs = read_nist()
+    else:
+        ndata, nerrs = None, {}
+    n_active, n_events, n_line = evaluate_nist(ndata, nerrs, state, now)
+    active.update(n_active)
+    events += n_events
+    text = summary(res, errs) + "\n" + m_line + "\n" + c_line + "\n" + n_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1050,7 +1157,7 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "有异常会推送到这里。\n" + text, args.dry_run)
+             "以及 NIST 有没有发布新的密码淘汰时间表，有异常会推送到这里。\n" + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
     for aid, (lvl, title, body) in active.items():
