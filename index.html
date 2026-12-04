@@ -237,6 +237,10 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
 #bHist td,#bHist th{padding:7px 8px;font-size:12.5px;white-space:nowrap}
 #bHist tr.now td{background:rgba(111,211,255,.08);color:var(--text);font-weight:600}
 #bHist tr.now td:first-child{box-shadow:inset 2px 0 0 var(--accent)}
+#bGate td{white-space:normal;font-size:13px}
+#bGate td:last-child{white-space:nowrap}
+#bGate tr.now td{background:rgba(111,211,255,.08);color:var(--text);font-weight:600}
+#bGate tr.now td:first-child{box-shadow:inset 2px 0 0 var(--accent)}
 
 /* ---------- 被动收入 ---------- */
 .inc-sum{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
@@ -422,6 +426,12 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
       <div class="ph"><h3>历史对照 · 比特币历次大跌</h3></div>
       <div class="tablewrap" id="bHist"></div>
       <div class="note" style="margin-top:8px">价格按盘中最高、最低点；"收复"指从最低点涨回前高的用时。加密恐惧贪婪指数（Alternative.me）从 2018 年 2 月才有，之前标"—"；表里的恐惧贪婪由接口实时计算。2020 年新冠闪崩是牛市中途的急跌，不是周期熊市，放在这里对照恐慌的深度。</div>
+    </div>
+
+    <div class="panel">
+      <div class="ph"><h3>根基开关</h3><span class="aside" id="bGateAside"></span></div>
+      <div class="tablewrap"><div id="bGate"></div></div>
+      <div class="note" style="margin-top:8px">暂停只看根基（椭圆曲线有没有受影响、抗量子升级走到哪一步），不看价格：档位本来就是为下跌设计的。前两档的恐慌确认照旧。节点发生后由 Claude 改开关，盯链机器人和这里同步。</div>
     </div>
 
     <div class="panel">
@@ -1317,6 +1327,19 @@ const Btc = (() => {
     needFear: true, fearMax: 20,
     tiers: [ {dd:65,pct:20,done:false}, {dd:70,pct:20,done:false}, {dd:75,pct:20,done:false}, {dd:80,pct:20,done:false}, {dd:85,pct:20,done:false} ]   // 2026-12-03 从 60% 起改成 65% 起
   };
+  // 买入的"根基开关"（2026-12-04 你确认按节点分批恢复），和盯链机器人 chain_watch.py 的 BTC_GATE 保持一致。
+  // frac = 每档按原计划的几成买：0 = 暂停；1/3、2/3、1 = 分批恢复。stage = 现在在下表第几行（从 0 数）。节点发生时由 Claude 改这里并提交。
+  const GATE = {frac: 0, stage: 0, since: '2026-12-04', why: '椭圆曲线（secp256k1）有没有受影响还没说清楚'};
+  const GATE_STEPS = [
+    {when:'椭圆曲线（secp256k1）有没有受影响还没说清楚（2026-12-04 起）', act:'暂停'},
+    {when:'官方或论文说清受影响的算法，比特币的签名不在其中', act:'恢复原档位'},
+    {when:'2027 年 1 月底抗量子草案按时出来，选的是哈希签名，主要开发者、矿池、交易所公开支持，没有分裂', act:'每档买原计划的 1/3'},
+    {when:'激活高度锁定', act:'每档买到 2/3'},
+    {when:'新地址类型上线，你的 BTC 迁移完', act:'全部恢复'},
+    {when:'链上红灯（量子金丝雀）', act:'全停，从头再走'},
+    {when:'到 2027 年 1 月底既没有澄清，也没有草案', act:'不自动恢复，重新评估'}
+  ];
+  const gateTxt = f => f <= 0 ? '暂停' : f >= 1 ? '原计划' : `原计划的 ${Math.round(f*3)}/3`;
   const LS = 'btc_rules_v1';
   const $ = id => document.getElementById(id);
   const fmt = (n, d=0) => n==null||isNaN(n) ? '—' : n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
@@ -1363,7 +1386,8 @@ const Btc = (() => {
     if(t.done) return {cls:'done', k:'g', text:'已执行'};
     if(!d) return {cls:'', k:'x', text:'—'};
     const hit = d.dd*100 >= t.dd, needF = i < 2 && cfg.needFear;
-    if(hit && (!needF || fearOk(d))) return {cls:'hit', k:'r', text:'已触发 · 待执行', hit:true};
+    if(hit && GATE.frac <= 0) return {cls:'wait', k:'o', text:'价格已到 · 根基开关暂停中', paused:true};
+    if(hit && (!needF || fearOk(d))) return {cls:'hit', k:'r', text: GATE.frac >= 1 ? '已触发 · 待执行' : `已触发 · 先买${gateTxt(GATE.frac)}`, hit:true};
     if(hit && needF) return {cls:'wait', k:'y', text:'价格已到 · 等恐慌确认'};
     return {cls:'', k:'x', text:`还差 ${pct(1 - (1 - t.dd/100) / (1 - d.dd))}`};
   }
@@ -1418,7 +1442,7 @@ const Btc = (() => {
         <td class="n"><input type="number" step="1" min="1" max="95" data-i="${i}" data-k="dd" value="${t.dd}"> %</td>
         <td class="n">$${fmt(price)}</td>
         <td class="n"><input type="number" step="1" min="0" max="100" data-i="${i}" data-k="pct" value="${t.pct}"> %</td>
-        <td class="n">$${fmt(amt)}</td>
+        <td class="n">$${fmt(amt)}${GATE.frac > 0 && GATE.frac < 1 ? `<div class="note">现按 ${Math.round(GATE.frac*3)}/3：$${fmt(amt*GATE.frac)}</div>` : ''}</td>
         <td class="n">${fmt(amt/price, 3)} 枚</td>
         <td>${pillH(st.k, st.text)}</td>
         <td><input type="checkbox" data-i="${i}" data-k="done" ${t.done?'checked':''}></td>
@@ -1431,26 +1455,44 @@ const Btc = (() => {
     renderLadder();
   }
 
+  function renderGate(){
+    let h = '<table><thead><tr><th>看得见的事件</th><th>动作</th></tr></thead><tbody>';
+    GATE_STEPS.forEach((s, i) => {
+      const now = i === GATE.stage;
+      h += `<tr class="${now ? 'now' : ''}"><td>${s.when}${now ? ' ' + pillH(GATE.frac > 0 ? 'g' : 'o', '现在在这里') : ''}</td><td>${s.act}</td></tr>`;
+    });
+    $('bGate').innerHTML = h + '</tbody></table>';
+    $('bGateAside').textContent = GATE.frac <= 0 ? `${GATE.since} 起暂停买入` : `每档按${gateTxt(GATE.frac)}买`;
+  }
+
   function renderAdvice(d){
-    const L = [], hits = cfg.tiers.map((t,i) => ({t,i,st:tierStatus(t,i,d)})).filter(x => x.st.hit);
+    const all = cfg.tiers.map((t,i) => ({t,i,st:tierStatus(t,i,d)}));
+    const L = [], hits = all.filter(x => x.st.hit), paused = all.filter(x => x.st.paused);
+    const gateNext = '官方或论文说清受影响的算法、里面没有比特币签名，就恢复原档位；或者 2027 年 1 月底抗量子草案按时出来、选哈希签名、没有分裂，每档先买 1/3';
     let lv = 'g', head;
     if(hits.length){
       lv = 'r';
-      const amt = hits.reduce((a,x) => a + cfg.ammo*x.t.pct/100, 0);
+      const amt = hits.reduce((a,x) => a + cfg.ammo*x.t.pct/100, 0) * Math.min(1, GATE.frac);
       head = `按你的规则，${hits.map(x => '第 '+(x.i+1)+' 档').join('、')} 已触发`;
-      L.push({k:'r', h:`<b>${head}：合计约 $${fmt(amt)}，按现价约 ${fmt(amt/d.price,3)} 枚 BTC。</b>建议在交易所买原生 BTC 后提到硬件钱包；执行后在表里勾选"已执行"。`});
+      L.push({k:'r', h:`<b>${head}${GATE.frac < 1 ? `（根基开关：先买${gateTxt(GATE.frac)}）` : ''}：合计约 $${fmt(amt)}，按现价约 ${fmt(amt/d.price,3)} 枚 BTC。</b>建议在交易所买原生 BTC 后提到硬件钱包；执行后在表里勾选"已执行"。`});
+    } else if(paused.length){
+      lv = 'o'; head = `价格到了${paused.map(x => '第 '+(x.i+1)+' 档').join('、')}，但根基开关暂停中，先不买`;
+      L.push({k:'o', h:`<b>${head}。</b>原因：${GATE.why}。恢复条件：${gateNext}。`});
     } else if(fearOk(d) && d.dd >= 0.5){ lv = 'o'; head = '比特币处在熊市、情绪极度恐惧，但还没到你的买入档位'; }
     else if(d.dd >= 0.3){ lv = 'y'; head = '比特币在大幅回调，还没到你的买入档位'; }
     else head = '比特币离买入档位还远，继续等待';
     const next = cfg.tiers.map((t,i) => ({t,i})).find(x => !x.t.done && d.dd*100 < x.t.dd);
     if(next) L.push({k:'i', h:`下一档是第 ${next.i+1} 档：BTC 再跌 <b class="num">${pct(1 - (1 - next.t.dd/100)/(1 - d.dd))}</b>，到 <b class="num">$${fmt(cfg.peak*(1-next.t.dd/100))}</b>。`});
     L.push({k: fearOk(d)?'o':'y', h:`恐慌信号：加密恐惧贪婪 <span class="num">${fmt(d.fg)}</span>（${fgLevel(d.fg)[1]}），本轮最低 <span class="num">${fmt(d.fgMinEp?.v)}</span> · 回撤 <span class="num">${pct(d.dd)}</span>。${cfg.needFear ? (fearOk(d) ? '<b>前两档的恐慌确认条件已满足。</b>' : `前两档的恐慌确认未满足（需要 ≤ ${cfg.fearMax}）。`) : ''}`});
+    if(GATE.frac <= 0 && !paused.length) L.push({k:'o', h:`<b>根基开关：${GATE.since} 起暂停买入</b>（${GATE.why}），到价也先不买。恢复条件：${gateNext}。`});
+    else if(GATE.frac > 0 && GATE.frac < 1) L.push({k:'y', h:`<b>根基开关：每档先买${gateTxt(GATE.frac)}。</b>下一个节点见上面的"根基开关"。`});
     L.push({k:'n', h:'比特币前两轮熊市都在高点后约 12 个月见底，跌幅一轮比一轮浅（-84%、-77%）。规则是你冷静时定的，触发了就按规则执行，不必再猜底。'});
     $('bAdvice').innerHTML = items(L);
-    setStatus('bDot','bText', lv, head + (next && !hits.length ? `，下一档还差 ${pct(1 - (1 - next.t.dd/100)/(1 - d.dd))}` : ''));
+    setStatus('bDot','bText', lv, head + (next && !hits.length && !paused.length ? `，下一档还差 ${pct(1 - (1 - next.t.dd/100)/(1 - d.dd))}` : '') + (GATE.frac <= 0 && !paused.length ? '（买入暂停中）' : ''));
   }
 
   function renderAll(){
+    renderGate();
     $('bAmmo').value = cfg.ammo; $('bPeak').value = cfg.peak; $('bNeedFear').checked = !!cfg.needFear; $('bFearMax').value = cfg.fearMax;
     renderRules();
     if(last){ last.dd = 1 - last.price / cfg.peak; renderMetrics(last); renderAdvice(last); }

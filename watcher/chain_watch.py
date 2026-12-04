@@ -96,6 +96,19 @@ BUY_TIERS = {
 }
 US_FEAR_VIX, US_FEAR_FG = 30, 25         # 美股恐慌确认：VIX ≥ 30 或 CNN 恐惧贪婪 ≤ 25
 BTC_FEAR_MAX = 20                        # 比特币前两档：加密恐惧贪婪 ≤ 20
+# 比特币买入的"根基开关"（2026-12-04 用户确认按节点分批恢复），和检查页 index.html 的 GATE 保持一致。
+# frac = 每档按原计划的几成买：0 = 暂停；1/3、2/3、1 = 分批恢复。节点发生时手动改这里并提交。
+# 节点：官方或论文说清受影响的算法、比特币签名不在其中 → 1；2027-01 底抗量子草案按时出、选哈希签名、
+#       开发者/矿池/交易所公开支持、没分裂 → 1/3；激活高度锁定 → 2/3；新地址类型上线、自己的 BTC 迁移完 → 1；
+#       链上红灯 → 0；到 2027-01 底既没澄清也没草案 → 重新评估，不自动恢复。
+BTC_GATE = {"frac": 0, "since": "2026-12-04",
+            "why": "椭圆曲线（secp256k1）有没有受影响还没说清楚",
+            "next": "官方或论文说清受影响的算法、里面没有比特币签名 → 恢复原档位；"
+                    "或 2027 年 1 月底抗量子草案按时出来、选哈希签名、没有分裂 → 每档先买原计划的 1/3"}
+
+
+def gate_txt(f):
+    return "暂停" if f <= 0 else "原计划" if f >= 1 else f"原计划的 {round(f * 3)}/3"
 APPROACH_PP = 5                          # 离下一档还差 5 个百分点时先提醒（准备资金）
 REARM_PP = 5                             # 回撤收窄到档位以下 5 个百分点后，再跌到会重新提醒
 MARKET_FAIL_LIMIT = 36                   # 行情连续 6 小时读不到才提醒（买入提醒不急）
@@ -756,8 +769,15 @@ def evaluate_market(mkt, merrs, state, now):
         dd = (1 - price / s["peak"]) * 100
         url = base + ("#btc" if key == "btc" else "")
         unit_now = f"{cfg['unit']} {price:,.2f}" if price < 10_000 else f"{cfg['unit']} {price:,.0f}"
+        gate = BTC_GATE["frac"] if key == "btc" else 1
+        prev_gate = s.get("gate", gate) if key == "btc" else gate
+        if key == "btc":
+            if prev_gate != gate:   # 根基开关改了：已到价的档位按新比例重新提醒
+                for k2 in [k2 for k2, v in s["hit"].items() if v in ("fired", "paused")]:
+                    s["hit"].pop(k2)
+            s["gate"] = gate
 
-        fired, waiting = [], []
+        fired, waiting, paused = [], [], []
         for i, t in enumerate(cfg["dd"]):
             k = str(i)
             if dd < t - REARM_PP:
@@ -765,17 +785,28 @@ def evaluate_market(mkt, merrs, state, now):
                 continue
             if dd < t:
                 continue
-            if i < cfg["fear_n"] and not m["fear"]:
+            if gate <= 0:
+                if s["hit"].get(k) != "paused":
+                    paused.append(i)
+                    s["hit"][k] = "paused"
+            elif i < cfg["fear_n"] and not m["fear"]:
                 if k not in s["hit"]:
                     waiting.append(i)
                     s["hit"][k] = "wait"
             elif s["hit"].get(k) != "fired":
                 fired.append(i)
                 s["hit"][k] = "fired"
+        if paused:
+            events.append(("info", f"{name} 到了第 {'、'.join(str(i + 1) for i in paused)} 档，但买入暂停中",
+                           f"现价 {unit_now}，从前高回撤 {dd:.1f}%。按 {BTC_GATE['since']} 定的节点规则："
+                           f"{BTC_GATE['why']}，到价也先不买。恢复条件：{BTC_GATE['next']}。{m['fear_txt']}。", url))
         if fired:
-            lines = "；".join(f"第 {i + 1} 档（回撤 ≥ {cfg['dd'][i]}%）投入弹药的 {cfg['pct'][i]}%" for i in fired)
+            part = "" if gate >= 1 else f"，按节点规则先买{gate_txt(gate)}"
+            lines = "；".join(f"第 {i + 1} 档（回撤 ≥ {cfg['dd'][i]}%）投入弹药的 {cfg['pct'][i]}%{part}" for i in fired)
+            topup = (f"之前按 {round(prev_gate * 3)}/3 买过的，补到{'原计划全额' if gate >= 1 else f' {round(gate * 3)}/3 '}即可。"
+                     if key == "btc" and 0 < prev_gate < gate else "")
             events.append(("warn", f"{name} 触发买入：第 {'、'.join(str(i + 1) for i in fired)} 档",
-                           f"现价 {unit_now}，从前高回撤 {dd:.1f}%。按你冷静时定的规则：{lines}。"
+                           f"现价 {unit_now}，从前高回撤 {dd:.1f}%。按你冷静时定的规则：{lines}。{topup}"
                            f"{m['fear_txt']}。已经手动买过的话忽略这条，并在检查页勾上\"已执行\"。", url))
         if waiting:
             cond = (f"VIX ≥ {US_FEAR_VIX} 或 CNN 恐惧贪婪 ≤ {US_FEAR_FG}" if key != "btc"
@@ -789,8 +820,10 @@ def evaluate_market(mkt, merrs, state, now):
         if nxt is not None:
             t = cfg["dd"][nxt]
             if dd >= t - APPROACH_PP and s.get("near") != nxt:
-                if key == "btc":
-                    prep = "提前确认买币的资金和交易所通道都准备好。"
+                if key == "btc" and gate <= 0:
+                    prep = f"注意：买入暂停中（{BTC_GATE['why']}），到价也先不买，恢复条件见检查页的\"根基开关\"。"
+                elif key == "btc":
+                    prep = f"提前确认买币的资金和交易所通道都准备好{'' if gate >= 1 else f'（按节点规则每档先买{gate_txt(gate)}）'}。"
                 elif nxt == 0:
                     prep = "前 4 档要用的钱要提前从 USDC 调到券商账户，转账通常 2~5 个工作日，按检查页的资金调拨提示准备。"
                 else:
@@ -804,6 +837,8 @@ def evaluate_market(mkt, merrs, state, now):
             parts.append(f"{cfg['unit']} 回撤 {dd:.1f}%（第 {nxt + 1} 档 {t}%）")
         else:
             parts.append(f"{cfg['unit']} 回撤 {dd:.1f}%（各档都已触发）")
+        if key == "btc" and gate < 1:
+            parts[-1] += f"，买入{gate_txt(gate)}" if gate > 0 else "，买入暂停中"
     return active, events, "买入档位：" + " · ".join(parts)
 
 
