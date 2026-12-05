@@ -47,7 +47,7 @@ STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
                "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视",
-               "usdcadmin": "USDC 合约"}
+               "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -225,6 +225,46 @@ USDC_ROLE_NAMES = {"impl": "合约代码", "admin": "升级权限（代理管理
                    "masterMinter": "铸币管理合约", "mmOwner": "铸币管理合约的管理员", "pauser": "暂停键",
                    "blacklister": "黑名单管理员"}
 USDC_ADMIN_FAIL_LIMIT = 36       # 连续 6 小时读不到才提醒
+
+# ---------- USDC 铸币权 ----------
+# 2026-12-05 加：谁能凭空印出 USDC。铸币额度由铸币管理合约分配，它的管理员是公钥已公开的普通账户；
+# Circle 主铸币账户本身也是公钥已公开的普通账户。椭圆曲线被攻破时，攻击者最直接的路子是给自己加铸币地址、
+# 调高额度，或者冒用主铸币账户把币铸给自己再砸盘。每轮读上一轮之后的铸币和铸币权变动（两个节点一致才算数），
+# 和下面 12/05 链上读到的基线比。
+USDC_MINT_TOPICS = {   # 事件签名的 keccak 哈希 → 类型
+    "0xab8530f87dc9b59234c4623bf917212bb2536d647574c8e7e5da92c2ede0c9f8": "mint",   # Mint(minter, to, amount)
+    "0x46980fca912ef9bcdbd36877427b6b90e860769f604e89c0e67720cece530d20": "conf",   # MinterConfigured(minter, allowance)
+    "0xe94479a9f7e1952cc78f2d6baab678adc1b772d936c6583def489e524cb66692": "rem",    # MinterRemoved(minter)
+}
+USDC_MINTERS = {   # 12/05 有铸币额度的 6 个地址：名字, 单笔铸币超过多少就报（None = 不看）, 额度调到多少以上就报（约为历史最高的 1.5 倍）
+    "0x5b6122c109b78c6755486966148c1d70a50a47d7": ("Circle 主铸币账户", None, 15e9),     # 普通账户，发过 15 万笔，公钥已公开
+    "0xfd78ee919681417d192449715b2594ab58f5d002": ("CCTP 跨链合约 V2", 20e6, 2.2e9),     # 每条跨链消息上限 1000 万
+    "0xc4922d64a24675e16e1586e3e3aa56c06fabe907": ("CCTP 跨链合约 V1", 20e6, 8e8),
+    "0x2222222d7164433c4c09b0b0d809a9b52c04c205": ("Circle Gateway 铸币合约", 50e6, 1.5e8),
+    "0xa669f564133a1612dbd6f5e579863aa0a34448bd": ("Circle 罚没登记合约", 10e6, 10e6),
+    "0x19a932fc5a8320939c3575302a8705147a7f27d8": ("Circle 小额铸币账户", 1e6, 1e6),     # 普通账户，额度只有 2 万多
+}
+USDC_MAIN_MINTER = "0x5b6122c109b78c6755486966148c1d70a50a47d7"
+USDC_BURNERS = {   # 有铸币资格但额度一直是 0 的 26 个地址，Circle 用来收币和销毁；抽查过去一年，主铸币账户只把币铸给这几个地址
+    "0x0057f169b9e1e57dd25cab68a23ae79c7b3f6ba5", "0x08966c2561ef3ac77ac479df4590886b4bfe869a",
+    "0x119cc12cb823eb6ee1d2da2b5e5de645af8f3e90", "0x1375c5ff3785850314f5a612a7837cc295075ef1",
+    "0x1971773285a553c2100c97a3a3ad04519f4e2186", "0x2322e81db282f22849c2eb0b749c688ea3611946",
+    "0x24bdd8771b08c2ea6fe0e898126e65bd49021be3", "0x2b52e60c844d7946b6d910d3296940dc889cc785",
+    "0x3005a4c0efe7e66f3f60ef8704983247a5c6ca61", "0x425a4093405dcc888ec7931d57574e0dfe0726c5",
+    "0x46544d6a546ef97d43a6aaa783db8cefcdd6c202", "0x55fe002aeff02f77364de339a1292923a15844b8",
+    "0x77777777dcc4d5a8b6e418fd04d8997ef11000ee", "0x77c923526ec8b93fb8c645cc49a623ade521377e",
+    "0x7bddba3607517a3a06b75c1fad1744d571de9a2d", "0x895f07957b863f4ab6086035a6990d8366bc3266",
+    "0x89661a593106ff15b24b8dd25ab8efad63cfeea7", "0x8967a7ce20043f876e42f8ad696b06bb632f0ca7",
+    "0x911cb2323c6fb580e39f92a6f58d1cb019e940cd", "0x93cb3290185be000afaead63c47c40ebce86bf7e",
+    "0xa1ef798a09cea66625a1b0b0ed28fb2732743609", "0xa5827f373aa4d1a8d3cfb92d29963ee97133d5c7",
+    "0xe400d09e98a5806bf501e93ed8e7623b78b4646f", "0xe898a5c06c1166178495e0faf27dae8dd4c97096",
+    "0xec72b99254d5a407b6caed24c1e771377e8eb70b", "0xf0f3ef1340530a3983e1c510e49319d9bfa8a74f",
+}
+USDC_MINT_CHUNK = 50        # 每次最多查 50 个区块（有的公共节点只允许 50）
+USDC_MINT_BACKLOG = 900     # 机器人停了很久时最多往回补约 3 小时，更早的跳过
+USDC_MINT_CONFIRM = 3       # 只看 3 个区块之前的，避开刚出块时节点之间不同步
+USDC_MINT_BIG = 1e9         # 已知地址单笔铸 10 亿以上，发一条普通提醒
+USDC_MINT_CRIT = 1e8        # 来路不明的铸币累计 1 亿以上，升级成重要警告
 
 HK = dt.timezone(dt.timedelta(hours=8))
 
@@ -638,6 +678,53 @@ def addr_kind(a):
         return f"普通账户，发过 {n} 笔交易，公钥已公开" if n else "普通账户，从没发过交易，公钥没公开"
     except Exception:
         return "类型没读到"
+
+
+def usdc_logs(rpc, frm, to):
+    """一个节点上 frm～to 区块里 USDC 的铸币和铸币权事件，整理成可以直接比较的元组。"""
+    out = []
+    for a in range(frm, to + 1, USDC_MINT_CHUNK):
+        q = {"jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [{
+            "address": USDC, "fromBlock": hex(a), "toBlock": hex(min(a + USDC_MINT_CHUNK - 1, to)),
+            "topics": [list(USDC_MINT_TOPICS)]}]}
+        for attempt in (0, 1):   # 公共节点偶尔抽风，同一段重试一次
+            try:
+                r = post_json(rpc, q)
+                if isinstance(r.get("result"), list):
+                    break
+                err = str(r.get("error"))[:80]
+            except Exception as e:
+                err = str(e)[:80]
+            if attempt:
+                raise RuntimeError(err)
+            time.sleep(1)
+        out += [(int(x["blockNumber"], 16), int(x["logIndex"], 16), x["transactionHash"].lower(),
+                 [t.lower() for t in x["topics"]], x["data"].lower()) for x in r["result"]]
+    return sorted(out)
+
+
+def read_usdc_mint(last):
+    """上一轮之后新出的区块里，USDC 的铸币、铸币权配置和撤销。两个节点结果一致才算数。"""
+    to, got, err = None, [], None
+    for rpc in RPCS:
+        try:
+            if to is None:
+                head = int(post_json(rpc, {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber",
+                                           "params": []})["result"], 16)
+                to = head - USDC_MINT_CONFIRM
+                frm = max(last + 1, to - USDC_MINT_BACKLOG) if last else to - 49
+                if frm > to:   # 没有新区块
+                    return {"frm": frm, "to": last, "skipped": 0, "logs": []}
+            got.append(usdc_logs(rpc, frm, to))
+            if len(got) == 2:
+                break
+        except Exception as e:
+            err = e
+    if len(got) < 2:
+        raise RuntimeError(f"凑不齐两个节点：{str(err)[:120]}")
+    if got[0] != got[1]:
+        raise RuntimeError("两个节点的铸币记录不一致，下一轮再看")
+    return {"frm": frm, "to": to, "skipped": frm - last - 1 if last else 0, "logs": got[0]}
 
 
 def read_all():
@@ -1190,6 +1277,135 @@ def evaluate_usdc_admin(d, err, state, now):
     return active, events, f"USDC 合约：{'已被暂停' if d['paused'] else '没暂停'}，{role_txt}，{pz_txt}"
 
 
+USDC_MINT_ADVICE = ("打开 Claude 核实：Circle 有没有公告、相关地址是谁。核实前资金不动，也不要在 DEX 上低价卖 USDC 或存款凭证；"
+                    "如果同时出现 USDC 价格下跌、被暂停或换管理员，按稳定币危机演练处理，原因是椭圆曲线被攻破时按红灯预案（不换 BTC）。")
+
+
+def sp(name):   # 名字以英文结尾时，后面接中文要空一格
+    return " " if name[-1].isascii() else ""
+
+
+def evaluate_usdc_mint(d, err, state, now):
+    """USDC 铸币权和异常铸币。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events = {}, []
+    fails = state.setdefault("fail", {})
+    st = state.setdefault("usdc_mint", {})
+    if err:
+        fails["usdcmint"] = fails.get("usdcmint", 0) + 1
+        print("USDC 铸币读取失败：", err)
+        if fails["usdcmint"] >= USDC_ADMIN_FAIL_LIMIT:
+            active["data:usdcmint"] = ("warn", "USDC 铸币监视读取失败",
+                                       f"已经 {fails['usdcmint'] // 6} 小时读不到以太坊节点的铸币记录，"
+                                       "新增铸币地址、额度异常、来路不明的铸币这几项提醒暂时失效。")
+        return active, events, "USDC 铸币：读取失败"
+    fails["usdcmint"] = 0
+    st["last"] = d["to"]
+    allow_seen = st.setdefault("allow", {})   # 基线以外拿到额度的地址 → 报过的最高额度
+    zero_seen = st.setdefault("zero", [])     # 基线以外新增的、只能销毁的地址（报过了）
+    tally = st.setdefault("tally", {})        # 来路不明的铸币累计金额（按铸币地址或接收地址）
+    cool = st.setdefault("cool", {})          # 额度超上限、单笔超上限：上次报的时间
+    minted, runs, new0, removed, big = 0.0, {}, [], [], []
+
+    def add(key, amt, tx):   # 同一轮里同一件事合并成一条
+        r = runs.setdefault(key, [0.0, 0, 0.0, tx])
+        r[0] += amt
+        r[1] += 1
+        r[2] = max(r[2], amt)
+
+    for _blk, _idx, tx, topics, data in d["logs"]:
+        kind = USDC_MINT_TOPICS.get(topics[0])
+        m = "0x" + topics[1][-40:]
+        name, single, cap = USDC_MINTERS.get(m, (None, None, None))
+        if kind == "mint":
+            amt = int(data, 16) / 1e6
+            dst = "0x" + topics[2][-40:]
+            minted += amt
+            if name is None:
+                add(("stranger", m), amt, tx)
+            elif m == USDC_MAIN_MINTER and dst not in USDC_BURNERS and dst not in USDC_MINTERS:
+                add(("outsider", dst), amt, tx)
+            elif single and amt > single:
+                add(("oversize", m), amt, tx)
+            elif amt >= USDC_MINT_BIG:
+                big.append((name, amt, tx))
+        elif kind == "conf":
+            allow = int(data, 16) / 1e6
+            if name:
+                if allow > cap and now - cool.get("cap:" + m, 0) >= 7 * 86400:
+                    cool["cap:" + m] = now
+                    events.append(("warn", f"{name}{sp(name)}的 USDC 铸币额度调到了历史最高以上",
+                                   f"{name}（{short(m)}）的铸币额度调到了 {fmt_usd(allow)}，12/05 记下的上限是 {fmt_usd(cap)}。"
+                                   "Circle 业务量暴增时会调高额度；如果市场平静、Circle 也没有公告，可能是铸币管理员的钥匙被盗。"
+                                   + USDC_MINT_ADVICE, f"https://etherscan.io/tx/{tx}"))
+            elif allow == 0:
+                if m not in USDC_BURNERS and m not in zero_seen and m not in allow_seen:
+                    zero_seen.append(m)
+                    new0.append(m)
+            elif m not in allow_seen or allow >= USDC_MINT_BIG > allow_seen[m]:
+                if m in allow_seen:
+                    title = "新增的 USDC 铸币地址额度调到了 10 亿以上"
+                elif m in USDC_BURNERS or m in zero_seen:
+                    title = "一个原本只能销毁的地址拿到了 USDC 铸币额度"
+                else:
+                    title = "USDC 新增了一个铸币地址"
+                events.append(("crit" if allow >= USDC_MINT_BIG else "warn", title,
+                               f"{short(m)}（{addr_kind(m)}）拿到了 {fmt_usd(allow)}的铸币额度，它不在 12/05 记下的 6 个铸币地址里。"
+                               "铸币额度由铸币管理合约分配，它的管理员是公钥已公开的普通账户。"
+                               "Circle 上新产品时也会加铸币地址，一般是合约、额度从小开始、官网有说明；"
+                               "如果是普通账户、额度很大、Circle 没有公告，就可能是铸币管理员的钥匙被盗。" + USDC_MINT_ADVICE,
+                               f"https://etherscan.io/tx/{tx}"))
+                allow_seen[m] = max(allow_seen.get(m, 0), allow)
+        elif kind == "rem":
+            removed.append(name or short(m))
+
+    for (kind, a), (amt, n, mx, tx) in runs.items():
+        url = f"https://etherscan.io/tx/{tx}"
+        if kind == "oversize":
+            name, single, _ = USDC_MINTERS[a]
+            if now - cool.get("one:" + a, 0) >= 86400:
+                cool["one:" + a] = now
+                events.append(("warn", f"{name}{sp(name)}单笔铸的 USDC 超过平时上限",
+                               f"{name}（{short(a)}）这一轮有 {n} 笔铸币超过 {fmt_usd(single)}，最大一笔 {fmt_usd(mx)}。"
+                               "可能是 Circle 调高了上限，也可能是签名钥匙被盗、伪造了跨链消息（这些签名同样用椭圆曲线）。"
+                               + USDC_MINT_ADVICE, url))
+            continue
+        key = f"{kind}:{a}"
+        before = tally.get(key, 0.0)
+        tally[key] = before + amt
+        if before and not before < USDC_MINT_CRIT <= before + amt:
+            continue   # 报过了，累计也没有跨过 1 亿，不重复报
+        lvl = "crit" if before + amt >= USDC_MINT_CRIT else "warn"
+        if kind == "stranger":
+            title = "一个不在名单里的地址铸出了 USDC" if not before else "不在名单里的地址累计铸了 1 亿以上 USDC"
+            body = (f"{short(a)}（{addr_kind(a)}）这一轮铸了 {fmt_usd(amt)}，累计 {fmt_usd(before + amt)}。"
+                    "它不在 12/05 记下的 6 个铸币地址里，可能是 Circle 新上线的产品，也可能是铸币权被盗。")
+        else:
+            title = "Circle 主铸币账户把 USDC 铸给了外部地址" if not before else "主铸币账户给外部地址累计铸了 1 亿以上 USDC"
+            body = (f"主铸币账户 {short(USDC_MAIN_MINTER)} 给 {short(a)}（{addr_kind(a)}）铸了 {fmt_usd(amt)}，"
+                    f"累计 {fmt_usd(before + amt)}。抽查过去一年，它只把币铸给 Circle 自己的 26 个收币地址。"
+                    "这个账户是公钥已公开的普通账户，椭圆曲线被攻破时可能被冒用；也可能是 Circle 改了流程（例如直接铸给大客户）。")
+        events.append((lvl, title, body + USDC_MINT_ADVICE, url))
+    for name, amt, tx in big:
+        events.append(("info", f"Circle 一次铸了 {fmt_usd(amt)} USDC",
+                       f"{name}{sp(name)}一次铸了 {fmt_usd(amt)}，单笔 10 亿以上很少见。铸币地址是已知的，多半是大客户入金或市场需求大增，"
+                       "一般不用处理；如果同时出现别的 USDC 异常，再让 Claude 看。", f"https://etherscan.io/tx/{tx}"))
+    if new0:
+        events.append(("info", "USDC 新增了只能销毁的地址",
+                       f"新增 {len(new0)} 个额度为 0 的铸币资格地址（{'、'.join(short(a) for a in new0)}）。"
+                       "Circle 一般几个月加一批，用来收币和销毁，本身不能铸币；之后它们如果拿到铸币额度，会再提醒。",
+                       f"https://etherscan.io/token/{USDC}"))
+    if removed:
+        events.append(("info", "USDC 撤销了铸币地址",
+                       f"被撤销的：{'、'.join(removed)}。撤销本身不会让 USDC 变多，一般是 Circle 停用旧合约或旧账户，不用处理。",
+                       f"https://etherscan.io/token/{USDC}"))
+    hist = [h for h in st.get("hist", []) if h[0] > now - 86400] + [[now, round(minted)]]
+    st["hist"] = hist
+    who = ("有额度的铸币地址还是 12/05 那 6 个" if not allow_seen
+           else f"有额度的铸币地址比 12/05 多了 {len(allow_seen)} 个")
+    gap = f"（机器人停太久，跳过了 {d['skipped']} 个区块）" if d["skipped"] else ""
+    return active, events, f"USDC 铸币：近 24 小时铸了 {fmt_usd(sum(h[1] for h in hist))}，{who}{gap}"
+
+
 def summary(res, errs):
     lines = []
     for key, name in POOL_NAMES.items():
@@ -1310,7 +1526,14 @@ def main():
     u_active, u_events, u_line = evaluate_usdc_admin(ua, uerr, state, now)
     active.update(u_active)
     events += u_events
-    text = summary(res, errs) + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line
+    try:
+        um, umerr = read_usdc_mint(state.get("usdc_mint", {}).get("last")), None
+    except Exception as e:
+        um, umerr = None, str(e)[:200]
+    um_active, um_events, um_line = evaluate_usdc_mint(um, umerr, state, now)
+    active.update(um_active)
+    events += um_events
+    text = summary(res, errs) + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1320,7 +1543,7 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停或换管理员，有异常会推送到这里。\n"
+             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，有异常会推送到这里。\n"
              + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
