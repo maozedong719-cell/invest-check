@@ -1093,7 +1093,7 @@ def evaluate_canary(can, cerr, state, now):
     fails["canary"] = 0
     # 2026-12-04 用户冷静时定的红灯预案
     pause = ("按红灯预案：①停掉所有买入，也不要把 USDC 换成 BTC；"
-             "②一小时内把老账户里的存款凭证（Aave、Steakhouse、Compound）和 aWETH、ETH、LINK 直接转进保险箱地址，"
+             "②一小时内把老账户里的存款凭证（Aave、Steakhouse、Gauntlet，Compound 有仓位也算）和 aWETH、ETH、LINK 直接转进保险箱地址，"
              "不用先取出来，利息照拿，误报也几乎没有损失；③打开 Claude 核实；④BTC 不动。")
 
     for n, (addr, lvl) in CANARY_PUZZLES.items():
@@ -1216,7 +1216,7 @@ USDC_PAUSED = ("crit", "以太坊上的 USDC 被暂停了",
                "现在所有 USDC 的转账和池子存取都停了，你池子里的 USDC 暂时取不出来。"
                "暂停键的公钥之前从没公开过，所以大概率是 Circle 自己按的（应对攻击、执行监管命令，或者合约出了问题）。"
                "Circle 恢复时多半按暂停前的快照处理，所以：①不要在 DEX 上低价卖 USDC 或存款凭证；"
-               "②存款凭证（aEthUSDC、Steakhouse 份额、cUSDCv3）转账不经过 USDC 合约，一般仍然能转，除非协议自己也暂停了；"
+               "②存款凭证（aEthUSDC、Steakhouse 和 Gauntlet 份额、cUSDCv3）转账不经过 USDC 合约，一般仍然能转，除非协议自己也暂停了；"
                "③打开 Claude 核实 Circle 的公告和原因；④如果原因是椭圆曲线被攻破，按红灯预案把存款凭证、ETH、LINK 转进保险箱。")
 
 
