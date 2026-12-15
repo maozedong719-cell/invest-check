@@ -2,7 +2,8 @@
 """USDC 四池盯链机器人（另外盯 USDe 脱锚、Aave 上的 USDe 抵押规模、USDC/USDT 脱锚、Compound 新的链上提案、
 Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
 以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易；
-还有 NIST 有没有发布新的密码淘汰时间表，以及以太坊上的 USDC 合约有没有被暂停、升级或换管理员）。
+还有 NIST 有没有发布新的密码淘汰时间表，以太坊上的 USDC 合约有没有被暂停、升级或换管理员，
+以及 Aave USDC 池里两个大户的存款有没有大幅减少）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -25,6 +26,9 @@ import urllib.request
 USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 AAVE_ATOKEN = "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c"  # Aave V3 aEthUSDC
 AAVE_POOL = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"    # Aave V3 主池（读利率和利率策略）
+# Aave USDC 池里的两个大户（2026-12-15 合计约占存款 27%，是池里现金的 2.7 倍，都没有借款、随时能走）
+AAVE_WHALES = {"A": "0x176f3dab24a159341c0509bb36b833e7fdd0a132",   # 12/15 存款约 3.97 亿
+               "B": "0xd00e0079b8cab524f3fa20ea879a7736e512a5fc"}   # 12/15 取走 3 亿换去 Sky 后还剩约 3.28 亿
 COMET = "0xc3d688B66703497DAA19211EEdff47f25384cdc3"        # Compound V3 cUSDCv3
 MORPHO_VAULTS = {
     "steak": ("Morpho Steakhouse Prime", "0xbeef088055857739C12CD3765F20b7679Def0f51"),
@@ -47,7 +51,7 @@ STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
                "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视",
-               "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视"}
+               "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视", "whale": "Aave 大户监视"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -72,6 +76,8 @@ FEED_STALE = 27 * 3600                   # Chainlink 报价超过 27 小时没�
 USDE_COLL_GROW = 0.15                    # Aave 的 USDe 系抵押品 24 小时增长 15% 以上
 USDE_COLL_STEP = 2.5e8                   # 抵押品规模每跨过一个 2.5 亿台阶（从 15 亿起）提醒一次
 USDE_COLL_FLOOR = 1.5e9
+WHALE_STEP = 1e8                         # 大户存款比上次记录的高点少 1 亿以上才提醒（平时的小额进出不报）
+WHALE_FAIL_LIMIT = 36                    # 大户存款连续 6 小时读不到才提醒
 FAIL_LIMIT = 3                           # 连续读取失败几次才报警
 # 用户 2026-12-03 定的原则：只是挤兑就不动（利率会把钱拉回来，通常几小时恢复，等的时候利息更高）；
 # 挤兑再加上"本金有风险"的信号（坏账、非主流抵押品、稳定币脱锚、被黑）才马上取。推送标题和结论按这两类写。
@@ -748,6 +754,10 @@ def read_all():
             res[key] = read_morpho_chain(addr)
         except Exception as e:
             errs[key] = str(e)
+    try:
+        res["whale"] = {k: balance_of(AAVE_ATOKEN, a) / 1e6 for k, a in AAVE_WHALES.items()}
+    except Exception as e:
+        errs["whale"] = str(e)
     try:   # 接口读不到不影响链上的可取现金和坏账判断
         for key, extra in read_morpho_api().items():
             if key in res:
@@ -1220,6 +1230,53 @@ USDC_PAUSED = ("crit", "以太坊上的 USDC 被暂停了",
                "③打开 Claude 核实 Circle 的公告和原因；④如果原因是椭圆曲线被攻破，按红灯预案把存款凭证、ETH、LINK 转进保险箱。")
 
 
+def evaluate_whales(res, errs, state):
+    """Aave USDC 池两个大户的存款。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events = {}, []
+    fails = state.setdefault("fail", {})
+    st = state.setdefault("whale", {})   # ref = 上次提醒以来的高点，last = 上一轮的存款，tvl = 上一轮池子总存款
+    if "whale" not in res:
+        fails["whale"] = fails.get("whale", 0) + 1
+        print("Aave 大户存款读取失败：", errs.get("whale", "")[:120])
+        if fails["whale"] >= WHALE_FAIL_LIMIT:
+            active["data:whale"] = ("warn", "Aave 大户监视读取失败",
+                                    f"已经 {fails['whale'] // 6} 小时读不到两个大户的存款，他们大额取款的提醒暂时失效。")
+        return active, events, "Aave 大户：读取失败"
+    fails["whale"] = 0
+    bal, pool = res["whale"], res.get("aave")
+    total = sum(bal.values())
+    ref, last = st.setdefault("ref", {}), st.setdefault("last", {})
+    prev_tvl = st.get("tvl")
+    left = f"两个大户还剩 {fmt_usd(total)}"
+    if pool and pool["tvl"]:
+        left += (f"（占池子存款 {total / pool['tvl']:.0%}），池子现在可取 {fmt_usd(pool['liq'])}"
+                 f"（占 {pool['liq'] / pool['tvl']:.0%}）")
+    for k, v in bal.items():
+        link = f"https://etherscan.io/address/{AAVE_WHALES[k]}"
+        base = ref.get(k, v)
+        gone, step = base - v, last.get(k, v) - v
+        if gone >= WHALE_STEP:
+            # 存款凭证也可能只是转给了别的地址：这时池子总存款不会跟着减少
+            moved = bool(pool and prev_tvl and step >= WHALE_STEP and prev_tvl - pool["tvl"] < step * 0.5)
+            if moved:
+                events.append(("info", f"Aave 大户 {k} 的存款少了 {fmt_usd(gone)}，但池子总存款没跟着减少",
+                               f"从 {fmt_usd(base)} 降到 {fmt_usd(v)}。可能是把存款凭证转到了别的地址，或者同时有人补了进来，"
+                               f"池子的现金没有明显变少。{left}。新地址不在监视名单里，可以让 Claude 查一下去向。", link))
+            else:
+                events.append(("warn", f"挤兑：Aave 大户 {k} 取走 {fmt_usd(gone)}",
+                               f"存款从 {fmt_usd(base)} 降到 {fmt_usd(v)}。{left}。" + SQUEEZE_WARN, link))
+            ref[k] = v
+        else:
+            if -step >= WHALE_STEP:
+                events.append(("info", f"Aave 大户 {k} 存入 {fmt_usd(-step)}",
+                               f"存款从 {fmt_usd(last[k])} 升到 {fmt_usd(v)}。{left}。", link))
+            ref[k] = max(base, v)
+        last[k] = v
+    st["tvl"] = pool["tvl"] if pool else None
+    share = f"，占池子存款 {total / pool['tvl']:.0%}" if pool and pool["tvl"] else ""
+    return active, events, "Aave 大户：" + " · ".join(f"{k} {fmt_usd(v)}" for k, v in bal.items()) + share
+
+
 def evaluate_usdc_admin(d, err, state, now):
     """USDC 合约的暂停和管理权限。返回 (持续性异常, 一次性事件, 摘要一行)。"""
     active, events = {}, []
@@ -1500,6 +1557,9 @@ def main():
     now = int(time.time())
     res, errs = read_all()
     active, events = evaluate(res, errs, state, now)
+    w_active, w_events, w_line = evaluate_whales(res, errs, state)
+    active.update(w_active)
+    events += w_events
     mkt, merrs = read_market()
     m_active, m_events, m_line = evaluate_market(mkt, merrs, state, now)
     active.update(m_active)
@@ -1533,7 +1593,7 @@ def main():
     um_active, um_events, um_line = evaluate_usdc_mint(um, umerr, state, now)
     active.update(um_active)
     events += um_events
-    text = summary(res, errs) + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
+    text = summary(res, errs) + "\n" + w_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1543,7 +1603,7 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，有异常会推送到这里。\n"
+             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有 Aave 两个大户有没有大额取款，有异常会推送到这里。\n"
              + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
