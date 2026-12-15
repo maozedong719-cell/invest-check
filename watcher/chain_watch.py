@@ -978,6 +978,16 @@ def evaluate(res, errs, state, now):
                            f"https://www.tally.xyz/gov/compound/proposal/{ids[-1]}"))
         state["comp_prop"] = n
 
+    # 读不到数据时保留原来的报警，等读到了再判断，免得误发"已恢复正常"
+    unread = {k for k in errs if k in POOL_NAMES or k == "usde"}
+    if "stable" in errs:
+        unread |= set(STABLE_FEEDS)
+    for aid, prev in state.get("alerts", {}).items():
+        kind, k = aid.split(":", 1)
+        if kind != "data" and k in unread and aid not in active:
+            active[aid] = (prev["level"], prev["title"],
+                           "现在读不到最新数据，这是上一次读到的情况，还不能确认有没有恢复。请打开检查页看一下。")
+
     return active, events
 
 
@@ -1622,7 +1632,14 @@ def main():
     for aid in [a for a in alerts if a not in active]:
         k = aid.split(":", 1)[1]
         pool = POOL_NAMES.get(k) or EXTRA_NAMES.get(k, "")
-        push("info", f"{pool} 已恢复正常", f"之前的异常：{alerts[aid]['title']}。现在已经解除。", args.dry_run)
+        keys = set(STABLE_FEEDS) if k == "stable" else {k}
+        rest = [v[1] for a, v in active.items() if a.split(":", 1)[1] in keys]   # 同一个池子还没解除的报警
+        if rest:
+            what = "重新读到数据了" if aid.startswith("data:") else "解除了一项异常"
+            push("info", f"{pool} {what}，但还有 {len(rest)} 项报警没解除",
+                 f"已解除：{alerts[aid]['title']}。还没解除：{'；'.join(rest)}。", args.dry_run)
+        else:
+            push("info", f"{pool} 已恢复正常", f"之前的异常：{alerts[aid]['title']}。现在已经解除。", args.dry_run)
         del alerts[aid]
     for lvl, title, body, *url in events:   # 第 4 项（可选）是点开通知跳转的网址
         push(lvl, title, body, args.dry_run, *url)
