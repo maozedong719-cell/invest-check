@@ -90,6 +90,7 @@ REMIND = {"warn": 6 * 3600, "crit": 2 * 3600}  # 异常持续时多久再提醒�
 LEVEL_RANK = {"warn": 1, "crit": 2}
 HEARTBEAT_HOUR_HK = 9                    # 每天香港时间 9 点后发一条"运行正常"
 # 利用率拐点（Aave / Compound 的 USDC 拐点都是 90%，每次从链上读，治理改了也能跟上）
+KINK_CLEAR = 0.005                       # 越过拐点后，要回落到拐点以下 0.5 个百分点才算恢复（免得贴着拐点晃时反复推送）
 RATE_JUMP_X, RATE_JUMP_PP = 1.5, 0.015   # 存款利率比 1 小时内最低点高 50% 以上、且至少多 1.5 个百分点
 RATE_JUMP_COOLDOWN = 6 * 3600            # 同一个池子的利率突变 6 小时内只推一次
 
@@ -839,11 +840,13 @@ def evaluate(res, errs, state, now):
 
         # 利用率越过利率拐点：拐点以上利率陡升、可取现金很薄，大户再取一笔就可能见底
         util, kink, apy = d.get("util"), d.get("kink"), d.get("apy")
-        if util is not None and kink and util >= kink:
+        alerted = f"kink:{key}" in state.get("alerts", {})
+        if util is not None and kink and (util >= kink or (alerted and util >= kink - KINK_CLEAR)):
             rates = f"存款利率 {apy:.2%}" if apy is not None else ""
             if d.get("borrow") is not None:
                 rates += f"，借款利率 {d['borrow']:.2%}"
-            active[f"kink:{key}"] = ("warn", f"挤兑：{name} 利用率 {util:.1%}，越过 {kink:.0%} 拐点",
+            active[f"kink:{key}"] = ("warn", f"挤兑：{name} 利用率 {util:.1%}，"
+                                     + (f"越过 {kink:.0%} 拐点" if util >= kink else f"仍贴着 {kink:.0%} 拐点"),
                                      f"{rates}，可取 {fmt_usd(liq)}。拐点以上利率会加速上涨，逼借款人还钱、吸引新存款，"
                                      "通常几小时到几天回落；这段时间单笔大额取款可能失败。" + SQUEEZE_WARN)
 
