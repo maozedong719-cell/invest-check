@@ -4,7 +4,8 @@ Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQ
 以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易；
 还有 NIST 有没有发布新的密码淘汰时间表，以太坊上的 USDC 合约有没有被暂停、升级或换管理员，
 Aave USDC 池里两个大户的存款有没有大幅减少，Morpho 金库有没有把钱放进 Midnight 定期借贷，
-以及 Sky 的 sUSDS：USDS 价格、兑换池里的 USDC、兑换有没有暂停或被冻结、储蓄利率、盈余账户）。
+以及 Sky 的 sUSDS：USDS 价格、兑换池里的 USDC、兑换有没有暂停或被冻结、储蓄利率、盈余账户，
+还有那两个大户在 sUSDS 的存款）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -53,7 +54,8 @@ EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/U
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
                "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视",
                "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视", "whale": "Aave 大户监视",
-               "term": "Morpho 定期借贷监视", "sky": "Sky sUSDS"}
+               "term": "Morpho 定期借贷监视", "sky": "Sky sUSDS",
+               "skywhale": "sUSDS 大户监视"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -464,6 +466,15 @@ def read_sky():
             "ssr": (eth_call(SUSDS, "0x03607ceb") / 1e27) ** 31536000 - 1, "vow": vow}
 
 
+def read_sky_whales():
+    """两个大户在 sUSDS 里的存款（折成 USDS）和 sUSDS 总存款。"""
+    bal = {}
+    for k, a in AAVE_WHALES.items():
+        sh = balance_of(SUSDS, a)
+        bal[k] = eth_call(SUSDS, "0x07a2d13a" + hex(sh)[2:].rjust(64, "0")) / 1e18   # convertToAssets()
+    return {"bal": bal, "total": eth_call(SUSDS, "0x01e1d114") / 1e18}               # totalAssets()
+
+
 def read_morpho_terms():
     """读 Morpho 金库的借贷渠道：{金库: {tvl, new: {新渠道地址: {assets, long}}}}。long 是离到期 60 天以上的金额，
     不是 Midnight 定期渠道（没有期限）或读不到时为 None。"""
@@ -827,6 +838,10 @@ def read_all():
         res["sky"] = read_sky()
     except Exception as e:
         errs["sky"] = str(e)
+    try:
+        res["skywhale"] = read_sky_whales()
+    except Exception as e:
+        errs["skywhale"] = str(e)
     try:   # 接口读不到不影响链上的可取现金和坏账判断
         for key, extra in read_morpho_api().items():
             if key in res:
@@ -1184,7 +1199,7 @@ def evaluate_canary(can, cerr, state, now):
     fails["canary"] = 0
     # 2026-12-04 用户冷静时定的红灯预案
     pause = ("按红灯预案：①停掉所有买入，也不要把 USDC 换成 BTC；"
-             "②一小时内把老账户里的存款凭证（Aave、Steakhouse、Gauntlet，Compound 有仓位也算）和 aWETH、ETH、LINK 直接转进保险箱地址，"
+             "②一小时内把老账户里的存款凭证（Aave、Steakhouse、sUSDS，Gauntlet、Compound 有仓位也算）和 aWETH、ETH、LINK 直接转进保险箱地址，"
              "不用先取出来，利息照拿，误报也几乎没有损失；③打开 Claude 核实；④BTC 不动。")
 
     for n, (addr, lvl) in CANARY_PUZZLES.items():
@@ -1340,7 +1355,7 @@ def evaluate_whales(res, errs, state):
             # 存款凭证也可能只是转给了别的地址：这时池子总存款不会跟着减少
             moved = bool(pool and prev_tvl and step >= WHALE_STEP and prev_tvl - pool["tvl"] < step * 0.5)
             if moved:
-                events.append(("info", f"Aave 大户 {k} 的存款少了 {fmt_usd(gone)}，但池子总存款没跟着减少",
+                events.append(("warn", f"Aave 大户 {k} 的存款少了 {fmt_usd(gone)}，但池子总存款没跟着减少",
                                f"从 {fmt_usd(base)} 降到 {fmt_usd(v)}。可能是把存款凭证转到了别的地址，或者同时有人补了进来，"
                                f"池子的现金没有明显变少。{left}。新地址不在监视名单里，可以让 Claude 查一下去向。", link))
             else:
@@ -1356,6 +1371,54 @@ def evaluate_whales(res, errs, state):
     st["tvl"] = pool["tvl"] if pool else None
     share = f"，占池子存款 {total / pool['tvl']:.0%}" if pool and pool["tvl"] else ""
     return active, events, "Aave 大户：" + " · ".join(f"{k} {fmt_usd(v)}" for k, v in bal.items()) + share
+
+
+def evaluate_sky_whales(res, errs, state, aave_before):
+    """两个大户在 sUSDS 的存款。aave_before = 上一轮他们在 Aave 的存款，用来判断钱是不是换到了 Aave。
+    返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events = {}, []
+    fails = state.setdefault("fail", {})
+    st = state.setdefault("skywhale", {})   # ref = 上次提醒以来的高点，last = 上一轮的存款，total = 上一轮 sUSDS 总存款
+    if "skywhale" not in res:
+        fails["skywhale"] = fails.get("skywhale", 0) + 1
+        print("sUSDS 大户存款读取失败：", errs.get("skywhale", "")[:120])
+        if fails["skywhale"] >= WHALE_FAIL_LIMIT:
+            active["data:skywhale"] = ("warn", "sUSDS 大户监视读取失败",
+                                       f"已经 {fails['skywhale'] // 6} 小时读不到大户在 sUSDS 的存款，他们大额取款的提醒暂时失效。")
+        return active, events, "sUSDS 大户：读取失败"
+    fails["skywhale"] = 0
+    bal, total, sky = res["skywhale"]["bal"], res["skywhale"]["total"], res.get("sky")
+    ref, last, prev_total = st.setdefault("ref", {}), st.setdefault("last", {}), st.get("total")
+    both = sum(bal.values())
+    left = f"两个大户在 sUSDS 还有 {fmt_usd(both)}" + (f"（占 {both / total:.0%}）" if total else "")
+    if sky:
+        left += f"，兑换池还有 {fmt_usd(sky['psm'])} USDC" + (f"（占流通量 {sky['psm'] / sky['supply']:.0%}）" if sky["supply"] else "")
+    aave_now = res.get("whale", {})
+    for k, v in bal.items():
+        link = f"https://etherscan.io/address/{AAVE_WHALES[k]}"
+        base, prev = ref.get(k, v), last.get(k, v)
+        gone, step = base - v, prev - v
+        to_aave = aave_now.get(k, 0) - aave_before.get(k, aave_now.get(k, 0))
+        if gone >= WHALE_STEP:
+            if to_aave >= WHALE_STEP * 0.5:
+                why = f"同时这个地址在 Aave 多了 {fmt_usd(to_aave)}，多半是换地方吃利息。"
+            elif step >= WHALE_STEP and prev_total and prev_total - total < step * 0.5:
+                why = "但 sUSDS 总存款没跟着减少，可能只是把 sUSDS 转到了别的地址，新地址不在监视名单里。"
+            else:
+                why = "没看到钱进 Aave，去向不明，可以让 Claude 查一下。"
+            events.append(("warn", f"大户 {k} 从 sUSDS 转走 {fmt_usd(gone)}",
+                           f"存款从 {fmt_usd(base)} 降到 {fmt_usd(v)}。{why}{left}。大户换地方不等于出事；"
+                           "兑换池还在流通量的 25% 以上就不用急，同时收到 USDS 脱锚、暂停或冻结的提醒才马上换回 USDC。", link))
+            ref[k] = v
+        else:
+            if -step >= WHALE_STEP:
+                events.append(("info", f"大户 {k} 往 sUSDS 存入 {fmt_usd(-step)}",
+                               f"存款从 {fmt_usd(prev)} 升到 {fmt_usd(v)}。{left}。", link))
+            ref[k] = max(base, v)
+        last[k] = v
+    st["total"] = total
+    return active, events, ("sUSDS 大户：" + " · ".join(f"{k} {fmt_usd(v)}" for k, v in bal.items())
+                            + (f"，占 sUSDS 存款 {both / total:.0%}" if total else ""))
 
 
 def evaluate_terms(res, errs, state):
@@ -1767,6 +1830,7 @@ def main():
     now = int(time.time())
     res, errs = read_all()
     active, events = evaluate(res, errs, state, now)
+    aave_before = dict(state.get("whale", {}).get("last", {}))   # 要在下一行更新之前取
     w_active, w_events, w_line = evaluate_whales(res, errs, state)
     active.update(w_active)
     events += w_events
@@ -1776,6 +1840,9 @@ def main():
     s_active, s_events, s_line = evaluate_sky(res, errs, state, now)
     active.update(s_active)
     events += s_events
+    sw_active, sw_events, sw_line = evaluate_sky_whales(res, errs, state, aave_before)
+    active.update(sw_active)
+    events += sw_events
     mkt, merrs = read_market()
     m_active, m_events, m_line = evaluate_market(mkt, merrs, state, now)
     active.update(m_active)
@@ -1809,7 +1876,7 @@ def main():
     um_active, um_events, um_line = evaluate_usdc_mint(um, umerr, state, now)
     active.update(um_active)
     events += um_events
-    text = summary(res, errs) + "\n" + w_line + "\n" + t_line + "\n" + s_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
+    text = summary(res, errs) + "\n" + w_line + "\n" + t_line + "\n" + s_line + "\n" + sw_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1819,7 +1886,7 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有 Aave 两个大户有没有大额取款、Morpho 金库有没有把钱放进定期借贷、Sky 的 sUSDS 能不能正常换回 USDC，有异常会推送到这里。\n"
+             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有两个大户在 Aave 和 sUSDS 有没有大额进出、Morpho 金库有没有把钱放进定期借贷、Sky 的 sUSDS 能不能正常换回 USDC，有异常会推送到这里。\n"
              + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
