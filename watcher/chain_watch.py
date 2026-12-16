@@ -3,7 +3,8 @@
 Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
 以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易；
 还有 NIST 有没有发布新的密码淘汰时间表，以太坊上的 USDC 合约有没有被暂停、升级或换管理员，
-Aave USDC 池里两个大户的存款有没有大幅减少，以及 Morpho 金库有没有把钱放进 Midnight 定期借贷）。
+Aave USDC 池里两个大户的存款有没有大幅减少，Morpho 金库有没有把钱放进 Midnight 定期借贷，
+以及 Sky 的 sUSDS：USDS 价格、兑换池里的 USDC、兑换有没有暂停或被冻结、储蓄利率、盈余账户）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -52,7 +53,7 @@ EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/U
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
                "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视",
                "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视", "whale": "Aave 大户监视",
-               "term": "Morpho 定期借贷监视"}
+               "term": "Morpho 定期借贷监视", "sky": "Sky sUSDS"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -81,6 +82,20 @@ USDE_COLL_FLOOR = 1.5e9
 # Gauntlet 2026-12-16 提交接入 Midnight 定期借贷（0x122bf5fc26e13a90df5182e1c3e29fd24cc656d0），最早 12-23 生效
 MORPHO_ADAPTERS = {"steak": {"0x2b9681015a1fa2225d1fc8ae40538d3d64c58290"},
                    "gaunt": {"0xdf62f57ea333a842db200d4892c90f98204fa22f"}}
+# Sky 的 sUSDS：USDS 能不能 1:1 换回 USDC，全靠兑换池（LitePSM）里的 USDC
+SUSDS = "0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD"
+USDS = "0xdC035D45d973E3EC169d2276DDab16f1e407384F"
+DAI = "0x6B175474E89094C44Da98b954EedeAC495271d0F"
+SKY_PSM = "0xf6e72Db5454dd049d0788e411b06CfAF16853042"
+SKY_POCKET = "0x37305B1cD40574E4C5Ce33f8e8306Be057fD7341"    # 存放兑换用 USDC 的地址
+SKY_VAT = "0x35D1b3F3D7966A1DFe207aa4514C12a259A0492B"
+SKY_VOW = "0xA950524441892A31ebddF91d3cEEFa04Bf454466"       # 盈余账户；坏账会记到这里
+USDS_FEED = "0xfF30586cD0F29eD462364C7e81375FC0C71219b1"     # Chainlink USDS / USD
+USDS_CRIT = 0.995                        # 跌破就按"本金风险"处理
+PSM_WARN, PSM_CRIT = 0.25, 0.20          # 兑换池 USDC / (USDS + DAI 流通量)，2026-12-16 是 40%
+PSM_OUT_1H = 0.25                        # 兑换池 1 小时内流出 25% 以上
+VOW_DROP = 3e7                           # 盈余账户 24 小时内减少 3,000 万以上，可能是坏账
+SSR_GAP, SSR_GAP_HOURS = 0.005, 24       # sUSDS 利率比 Aave 低 0.5 个百分点以上、持续 24 小时才提醒
 TERM_MIN = 0.001                         # 新渠道里的钱占金库 0.1% 以上才算开始放款
 TERM_STEP = 0.10                         # 之后占比每多 10 个百分点提醒一次
 TERM_LONG = 60 * 86400                   # 离到期 60 天以上算长期
@@ -433,6 +448,20 @@ def read_morpho_chain(vault):
             if liq_params and words(eth_call_raw(MORPHO_BLUE, "0x2c3c9157" + mid))[:5] == liq_params:   # idToMarketParams
                 normal = take
     return {"tvl": tvl, "share": share, "liq": idle + normal, "liq_force": idle + force, "penalty": penalty}
+
+
+def read_sky():
+    """Sky 的 sUSDS：USDS 价格、兑换池 USDC、兑换费、是否被 Circle 冻结、储蓄利率、盈余账户。"""
+    w = words(eth_call_raw(USDS_FEED, "0xfeaf968c"))                               # latestRoundData()
+    if time.time() - w[3] > FEED_STALE:
+        raise RuntimeError("USDS 报价超过 27 小时没有更新")
+    supply = (total_supply(USDS) + total_supply(DAI)) / 1e18
+    vow = (eth_call(SKY_VAT, "0x6c25b346" + pad(SKY_VOW)) - eth_call(SKY_VAT, "0xf059212a" + pad(SKY_VOW))) / 1e45   # dai - sin
+    tout = eth_call(SKY_PSM, "0xfae036d5")                                         # USDS/DAI 换 USDC 的费率
+    return {"price": w[1] / 1e8, "supply": supply, "psm": balance_of(USDC, SKY_POCKET) / 1e6,
+            "halted": tout == 2**256 - 1, "fee": 0 if tout == 2**256 - 1 else tout / 1e18,
+            "frozen": eth_call(USDC, "0xfe575a87" + pad(SKY_POCKET)) != 0,         # isBlacklisted()
+            "ssr": (eth_call(SUSDS, "0x03607ceb") / 1e27) ** 31536000 - 1, "vow": vow}
 
 
 def read_morpho_terms():
@@ -794,6 +823,10 @@ def read_all():
         res["term"] = read_morpho_terms()
     except Exception as e:
         errs["term"] = str(e)
+    try:
+        res["sky"] = read_sky()
+    except Exception as e:
+        errs["sky"] = str(e)
     try:   # 接口读不到不影响链上的可取现金和坏账判断
         for key, extra in read_morpho_api().items():
             if key in res:
@@ -1372,6 +1405,88 @@ def evaluate_terms(res, errs, state):
     return active, events, "Morpho 定期借贷：" + " · ".join(parts)
 
 
+def evaluate_sky(res, errs, state, now):
+    """Sky 的 sUSDS。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events = {}, []
+    fails = state.setdefault("fail", {})
+    st = state.setdefault("sky", {})
+    link = f"https://etherscan.io/address/{SKY_POCKET}"
+    if "sky" not in res:
+        fails["sky"] = fails.get("sky", 0) + 1
+        print("Sky 读取失败：", errs.get("sky", "")[:120])
+        for aid, prev in state.get("alerts", {}).items():   # 读不到时保留原报警，免得误发"已恢复正常"
+            if aid.endswith(":sky") and not aid.startswith("data:"):
+                active[aid] = (prev["level"], prev["title"],
+                               "现在读不到最新数据，这是上一次读到的情况，还不能确认有没有恢复。")
+        if fails["sky"] >= FAIL_LIMIT:
+            active["data:sky"] = ("warn", "Sky sUSDS 数据读取失败",
+                                  f"已连续 {fails['sky']} 次读不到 USDS 价格或兑换池数据，请打开 Sky 官网手动确认。")
+        return active, events, "Sky sUSDS：读取失败"
+    fails["sky"] = 0
+    d = res["sky"]
+    share = d["psm"] / d["supply"] if d["supply"] else 0
+    pool_txt = f"兑换池还有 {fmt_usd(d['psm'])} USDC，占 USDS 和 DAI 流通量的 {share:.0%}。"
+
+    if d["price"] < USDS_CRIT:
+        active["peg:sky"] = ("crit", f"本金风险：USDS 脱锚：{d['price']:.4f} 美元",
+                             pool_txt + "先看 USDC 有没有一起跌：官方兑换还能 1:1 换回 USDC 就走官方兑换，不要在市场上低价卖。" + PRINCIPAL)
+    if d["frozen"]:
+        active["frozen:sky"] = ("crit", "本金风险：Circle 冻结了 Sky 的兑换池",
+                                "USDS 暂时不能按 1:1 换回 USDC。先核实 Circle 和 Sky 的公告，核实前不要在市场上低价卖 USDS 或 sUSDS。")
+    if d["halted"]:
+        active["halt:sky"] = ("crit", "本金风险：Sky 暂停了 USDS 换 USDC",
+                              pool_txt + "先看 Sky 的公告，弄清是维护还是出事。恢复后先换出来，不要在市场上低价卖。")
+    if share < PSM_WARN:
+        lvl = "crit" if share < PSM_CRIT else "warn"
+        active["psm:sky"] = (lvl, f"Sky 兑换池只剩流通量的 {share:.0%}",
+                             f"还有 {fmt_usd(d['psm'])} USDC。换完以后，USDS 暂时换不回 USDC。"
+                             + ("已经低于 20%：趁还能 1:1 兑换，先把 sUSDS 换回 USDC。" if lvl == "crit"
+                                else "还在 20% 以上先盯着，跌破 20% 就换回 USDC。"))
+    h = st.setdefault("psm", [])
+    p1 = peak_since(h, now, 3900)
+    if p1 and d["psm"] < p1 * (1 - PSM_OUT_1H):
+        active["out1h:sky"] = ("warn", f"Sky 兑换池 1 小时内流出 {1 - d['psm'] / p1:.0%}",
+                               f"从 {fmt_usd(p1)} 降到 {fmt_usd(d['psm'])}。" + pool_txt + "可能是大户在撤离，看一下有没有坏消息。")
+    h.append([now, d["psm"]])
+    st["psm"] = [x for x in h if x[0] >= now - 2 * 3600]
+
+    v = st.setdefault("vow", [])
+    top = peak_since(v, now, 24 * 3600 + 600)
+    if top is not None and top - d["vow"] >= VOW_DROP:
+        # 只发一次：过了 24 小时高点会滚出去，按持续异常处理会误发"已恢复正常"
+        events.append(("warn", f"Sky 盈余账户 24 小时内少了 {fmt_usd(top - d['vow'])}",
+                       "可能是出现坏账，也可能是正在清算或正常划款。让 Claude 查清原因；确认是坏账就换回 USDC。", link))
+        v.clear()
+    v.append([now, d["vow"]])
+    st["vow"] = [x for x in v if x[0] >= now - 26 * 3600]
+
+    fee0, ssr0 = st.get("fee"), st.get("ssr")
+    if fee0 is not None and not d["halted"] and abs(d["fee"] - fee0) > 1e-9:
+        events.append(("warn" if d["fee"] > fee0 else "info", f"USDS 换 USDC 的费率变成 {d['fee']:.2%}",
+                       f"之前是 {fee0:.2%}。", link))
+    if not d["halted"]:
+        st["fee"] = d["fee"]
+    if ssr0 is not None and abs(d["ssr"] - ssr0) >= 0.0001:
+        events.append(("info", f"sUSDS 利率从 {ssr0:.2%} {'降' if d['ssr'] < ssr0 else '升'}到 {d['ssr']:.2%}",
+                       "这是 Sky 治理定的利率，不随存款多少自动变。", link))
+    st["ssr"] = d["ssr"]
+    apy = res.get("aave", {}).get("apy")
+    if apy is not None:
+        gap = apy - d["ssr"]
+        if gap < SSR_GAP:
+            st["low"] = None
+        else:
+            low = st.get("low") or {"since": now, "sent": False}
+            if not low["sent"] and now - low["since"] >= SSR_GAP_HOURS * 3600:
+                events.append(("info", f"sUSDS 利率已经连续 {SSR_GAP_HOURS} 小时明显低于 Aave",
+                               f"现在 sUSDS {d['ssr']:.2%}，Aave {apy:.2%}。如果只是为了分散可以不动。", link))
+                low["sent"] = True
+            st["low"] = low
+    status = "，兑换已暂停" if d["halted"] else "，兑换池被冻结" if d["frozen"] else f"，兑换费 {d['fee']:.2%}"
+    return active, events, (f"Sky sUSDS：利率 {d['ssr']:.2%}，USDS {d['price']:.4f}，兑换池 {fmt_usd(d['psm'])}"
+                            f"（占流通量 {share:.0%}）{status}")
+
+
 def evaluate_usdc_admin(d, err, state, now):
     """USDC 合约的暂停和管理权限。返回 (持续性异常, 一次性事件, 摘要一行)。"""
     active, events = {}, []
@@ -1658,6 +1773,9 @@ def main():
     t_active, t_events, t_line = evaluate_terms(res, errs, state)
     active.update(t_active)
     events += t_events
+    s_active, s_events, s_line = evaluate_sky(res, errs, state, now)
+    active.update(s_active)
+    events += s_events
     mkt, merrs = read_market()
     m_active, m_events, m_line = evaluate_market(mkt, merrs, state, now)
     active.update(m_active)
@@ -1691,7 +1809,7 @@ def main():
     um_active, um_events, um_line = evaluate_usdc_mint(um, umerr, state, now)
     active.update(um_active)
     events += um_events
-    text = summary(res, errs) + "\n" + w_line + "\n" + t_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
+    text = summary(res, errs) + "\n" + w_line + "\n" + t_line + "\n" + s_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1701,7 +1819,7 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有 Aave 两个大户有没有大额取款、Morpho 金库有没有把钱放进定期借贷，有异常会推送到这里。\n"
+             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有 Aave 两个大户有没有大额取款、Morpho 金库有没有把钱放进定期借贷、Sky 的 sUSDS 能不能正常换回 USDC，有异常会推送到这里。\n"
              + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
