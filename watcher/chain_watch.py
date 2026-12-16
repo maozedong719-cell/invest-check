@@ -3,7 +3,7 @@
 Aave/Compound 利用率越过利率拐点、存款利率突变，标普 500 / QQQ / 比特币跌到买入档位，
 以及椭圆曲线密码的"量子金丝雀"：公钥公开的比特币谜题地址、2009–2010 年老币有没有被转走，以太坊上没人有私钥的地址有没有发出交易；
 还有 NIST 有没有发布新的密码淘汰时间表，以太坊上的 USDC 合约有没有被暂停、升级或换管理员，
-以及 Aave USDC 池里两个大户的存款有没有大幅减少）。
+Aave USDC 池里两个大户的存款有没有大幅减少，以及 Morpho 金库有没有把钱放进 Midnight 定期借贷）。
 
 由 GitHub Actions 每 10 分钟运行一次，读取以太坊主网上 4 个 USDC 池子的链上数据和行情，
 发现异常时通过 Bark 推送到手机。只用 Python 标准库。
@@ -51,7 +51,8 @@ STABLE_FEEDS = {"usdc": ("USDC", "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6"),
 EXTRA_NAMES = {"usde": "USDe", "usdc": "USDC", "usdt": "USDT", "stable": "USDC/USDT 报价",
                "voo": "标普 500 行情", "qqq": "QQQ 行情", "btc": "比特币行情", "morpho_api": "Morpho 接口",
                "canary": "量子金丝雀", "canary_eth": "以太坊金丝雀", "nist": "NIST 监视",
-               "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视", "whale": "Aave 大户监视"}
+               "usdcadmin": "USDC 合约", "usdcmint": "USDC 铸币监视", "whale": "Aave 大户监视",
+               "term": "Morpho 定期借贷监视"}
 COMP_GOV = "0x309a862bbC1A00e45506cB8A802D1ff10004c8C0"     # Compound 链上治理（Governor），改池子参数都要经过它
 
 RPCS = [   # 2026-12-03 实测可用；原来的 llamarpc、cloudflare-eth、ankr（要密钥）都已读不到
@@ -76,6 +77,14 @@ FEED_STALE = 27 * 3600                   # Chainlink 报价超过 27 小时没�
 USDE_COLL_GROW = 0.15                    # Aave 的 USDe 系抵押品 24 小时增长 15% 以上
 USDE_COLL_STEP = 2.5e8                   # 抵押品规模每跨过一个 2.5 亿台阶（从 15 亿起）提醒一次
 USDE_COLL_FLOOR = 1.5e9
+# Morpho 金库原有的借贷渠道（适配器），只借给 Blue 活期市场；多出来的就是新渠道。
+# Gauntlet 2026-12-16 提交接入 Midnight 定期借贷（0x122bf5fc26e13a90df5182e1c3e29fd24cc656d0），最早 12-23 生效
+MORPHO_ADAPTERS = {"steak": {"0x2b9681015a1fa2225d1fc8ae40538d3d64c58290"},
+                   "gaunt": {"0xdf62f57ea333a842db200d4892c90f98204fa22f"}}
+TERM_MIN = 0.001                         # 新渠道里的钱占金库 0.1% 以上才算开始放款
+TERM_STEP = 0.10                         # 之后占比每多 10 个百分点提醒一次
+TERM_LONG = 60 * 86400                   # 离到期 60 天以上算长期
+TERM_FAIL_LIMIT = 36                     # 连续 6 小时读不到才提醒
 WHALE_STEP = 1e8                         # 大户存款比上次记录的高点少 1 亿以上才提醒（平时的小额进出不报）
 WHALE_FAIL_LIMIT = 36                    # 大户存款连续 6 小时读不到才提醒
 FAIL_LIMIT = 3                           # 连续读取失败几次才报警
@@ -426,6 +435,28 @@ def read_morpho_chain(vault):
     return {"tvl": tvl, "share": share, "liq": idle + normal, "liq_force": idle + force, "penalty": penalty}
 
 
+def read_morpho_terms():
+    """读 Morpho 金库的借贷渠道：{金库: {tvl, new: {新渠道地址: {assets, long}}}}。long 是离到期 60 天以上的金额，
+    不是 Midnight 定期渠道（没有期限）或读不到时为 None。"""
+    out = {}
+    for key, (_, vault) in MORPHO_VAULTS.items():
+        new = {}
+        for i in range(eth_call(vault, "0x5aa22bc8")):                             # adaptersLength()
+            a = "0x" + eth_call_raw(vault, "0x4ef501ac" + hex(i)[2:].rjust(64, "0"))[-40:].lower()   # adapters(i)
+            if a in MORPHO_ADAPTERS[key]:
+                continue
+            assets, long = eth_call(a, "0x56c07573") / 1e6, None                   # realAssets()
+            try:
+                days = words(eth_call_raw(a, "0x4a41d89d"))[2:]                    # durations()：offset, 长度, 各档期限
+                alloc = words(eth_call_raw(a, "0x02044c76" + hex(len(days))[2:].rjust(64, "0")))[2:]   # durationAllocations(n)
+                long = next((v / 1e6 for d, v in zip(days, alloc) if d >= TERM_LONG), None)
+            except Exception:
+                pass
+            new[a] = {"assets": assets, "long": long}
+        out[key] = {"tvl": eth_call(vault, "0x01e1d114") / 1e6, "new": new}        # totalAssets()
+    return out
+
+
 def read_morpho_api():
     """Morpho 接口只用来读利率、排队中的配置变更和非主流抵押品（接口 2027-01-25 下线）。"""
     parts = []
@@ -759,6 +790,10 @@ def read_all():
         res["whale"] = {k: balance_of(AAVE_ATOKEN, a) / 1e6 for k, a in AAVE_WHALES.items()}
     except Exception as e:
         errs["whale"] = str(e)
+    try:
+        res["term"] = read_morpho_terms()
+    except Exception as e:
+        errs["term"] = str(e)
     try:   # 接口读不到不影响链上的可取现金和坏账判断
         for key, extra in read_morpho_api().items():
             if key in res:
@@ -1290,6 +1325,53 @@ def evaluate_whales(res, errs, state):
     return active, events, "Aave 大户：" + " · ".join(f"{k} {fmt_usd(v)}" for k, v in bal.items()) + share
 
 
+def evaluate_terms(res, errs, state):
+    """Morpho 金库有没有接入新的借贷渠道、往里放了多少钱。返回 (持续性异常, 一次性事件, 摘要一行)。"""
+    active, events, parts = {}, [], []
+    fails = state.setdefault("fail", {})
+    st = state.setdefault("term", {})   # seen = 已提醒过的新渠道，band = 已提醒到的占比档（0 = 还没放款）
+    if "term" not in res:
+        fails["term"] = fails.get("term", 0) + 1
+        print("Morpho 定期借贷读取失败：", errs.get("term", "")[:120])
+        if fails["term"] >= TERM_FAIL_LIMIT:
+            active["data:term"] = ("warn", "Morpho 定期借贷监视读取失败",
+                                   f"已经 {fails['term'] // 6} 小时读不到，金库接入新渠道、把钱放进定期的提醒暂时失效。")
+        return active, events, "Morpho 定期借贷：读取失败"
+    fails["term"] = 0
+    for key, d in res["term"].items():
+        name, short_name = MORPHO_VAULTS[key][0], MORPHO_VAULTS[key][0].split()[1]
+        link = f"https://etherscan.io/address/{MORPHO_VAULTS[key][1]}"
+        s = st.setdefault(key, {"seen": [], "band": 0})
+        fresh = [a for a in d["new"] if a not in s["seen"]]
+        if fresh:
+            known = all(d["new"][a]["long"] is not None for a in fresh)
+            events.append(("warn", f"{name} 已接入{'定期借贷' if known else '新的借贷渠道'}",
+                           ("排队的变更已经生效，金库可以开始把钱借进 Midnight 固定期限市场。到期前这部分钱不能随时收回，"
+                            "以后能取的现金可能变少。" if known else
+                            "这个渠道的类型没认出来，可能是定期借贷，也可能是别的协议。让 Claude 查一下再决定。")
+                           + "这不等于本金受损。如果打算长时间不看手机，趁现在取得出来先取。"
+                           + "新渠道：" + "、".join(short(a) for a in fresh) + "。", link))
+            s["seen"] += fresh
+        assets = sum(v["assets"] for v in d["new"].values())
+        longs = [v["long"] for v in d["new"].values() if v["long"] is not None]
+        share = assets / d["tvl"] if d["tvl"] else 0
+        band = 0 if share < TERM_MIN else 1 + int(share / TERM_STEP + 1e-9)
+        long_txt = f"，其中离到期 60 天以上的 {fmt_usd(sum(longs))}" if longs else ""
+        if band > s["band"]:
+            liq = res.get(key, {}).get("liq")
+            events.append(("warn", f"{name} 有 {share:.1%} 的钱放进了{'定期借贷' if longs else '新渠道'}",
+                           f"共 {fmt_usd(assets)}{long_txt}。"
+                           + (f"金库平时可取的现金是 {fmt_usd(liq)}。" if liq is not None else "")
+                           + "定期的钱到期前不能随时收回，占比越高，大家一起取款时越容易排队。", link))
+            s["band"] = band
+        elif band < s["band"] and share < (s["band"] - 1) * TERM_STEP - TERM_STEP / 2:
+            s["band"] = band   # 明显回落后再涨回来，会重新提醒；小幅晃动不重复推送
+        elif share < TERM_MIN:
+            s["band"] = 0
+        parts.append(f"{short_name} " + ("未接入" if not d["new"] else f"{share:.1%}（{fmt_usd(assets)}{long_txt}）"))
+    return active, events, "Morpho 定期借贷：" + " · ".join(parts)
+
+
 def evaluate_usdc_admin(d, err, state, now):
     """USDC 合约的暂停和管理权限。返回 (持续性异常, 一次性事件, 摘要一行)。"""
     active, events = {}, []
@@ -1573,6 +1655,9 @@ def main():
     w_active, w_events, w_line = evaluate_whales(res, errs, state)
     active.update(w_active)
     events += w_events
+    t_active, t_events, t_line = evaluate_terms(res, errs, state)
+    active.update(t_active)
+    events += t_events
     mkt, merrs = read_market()
     m_active, m_events, m_line = evaluate_market(mkt, merrs, state, now)
     active.update(m_active)
@@ -1606,7 +1691,7 @@ def main():
     um_active, um_events, um_line = evaluate_usdc_mint(um, umerr, state, now)
     active.update(um_active)
     events += um_events
-    text = summary(res, errs) + "\n" + w_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
+    text = summary(res, errs) + "\n" + w_line + "\n" + t_line + "\n" + m_line + "\n" + c_line + "\n" + n_line + "\n" + u_line + "\n" + um_line
     print(text)
 
     if args.test and args.test_level != "info":
@@ -1616,7 +1701,7 @@ def main():
         push("info", "盯链机器人已连接" if first_run else "测试推送",
              "每 10 分钟检查一次 4 个 USDC 池子（含利用率拐点和利率突变）、USDC/USDT/USDe 价格、Compound 提案、"
              "标普 500 / QQQ / 比特币的买入档位，以及量子金丝雀（公钥公开的比特币谜题地址、2009–2010 年老币有没有被转出，以太坊上没人有私钥的地址有没有发出交易），"
-             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有 Aave 两个大户有没有大额取款，有异常会推送到这里。\n"
+             "以及 NIST 有没有发布新的密码淘汰时间表、以太坊上的 USDC 合约有没有被暂停、换管理员、新增铸币地址或异常铸币，还有 Aave 两个大户有没有大额取款、Morpho 金库有没有把钱放进定期借贷，有异常会推送到这里。\n"
              + text, args.dry_run)
 
     alerts = state.setdefault("alerts", {})
