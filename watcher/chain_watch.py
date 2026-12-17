@@ -69,6 +69,8 @@ PAGE = "https://maozedong719-cell.github.io/invest-check/#usdc"
 
 # ---------- 阈值 ----------
 LIQ_WARN, LIQ_CRIT = 0.05, 0.02          # 可取现金 / 总存款
+CASH_FLOOR = {"steak": 1e7}              # 平时可取现金低于这个金额就提醒核对（比上面的 5% 更早）
+CASH_CLEAR = 1.2                         # 回到复查线的 1.2 倍以上才算恢复，免得贴着线反复推送
 OUT_1H_WARN, OUT_1H_CRIT = 0.08, 0.15    # 1 小时内存款从高点流出比例
 OUT_24H_WARN = 0.20                      # 24 小时内存款从高点流出比例
 SHARE_DROP = 0.0005                      # Morpho 份额价格下跌 0.05% 以上 = 坏账落地
@@ -101,6 +103,8 @@ SSR_GAP, SSR_GAP_HOURS = 0.005, 24       # sUSDS 利率比 Aave 低 0.5 个百�
 TERM_MIN = 0.001                         # 新渠道里的钱占金库 0.1% 以上才算开始放款
 TERM_STEP = 0.10                         # 之后占比每多 10 个百分点提醒一次
 TERM_LONG = 60 * 86400                   # 离到期 60 天以上算长期
+TERM_REVIEW, TERM_REARM = 0.25, 0.20     # 定期占比到 25% 就拿利率和 Aave 比一次；回落到 20% 以下后重新计
+TERM_EDGE = 0.005                        # 比 Aave 高不到 0.5 个百分点 = 没有明显优势
 TERM_FAIL_LIMIT = 36                     # 连续 6 小时读不到才提醒
 WHALE_STEP = 1e8                         # 大户存款比上次记录的高点少 1 亿以上才提醒（平时的小额进出不报）
 WHALE_FAIL_LIMIT = 36                    # 大户存款连续 6 小时读不到才提醒
@@ -902,6 +906,14 @@ def evaluate(res, errs, state, now):
             body += SQUEEZE_CRIT if lvl == "crit" else SQUEEZE_WARN
             active[f"liq:{key}"] = (lvl, f"挤兑：{name} 可取现金只剩 {ratio:.1%}", body)
 
+        # 1b) 可取现金低于复查线：还没到"挤兑"的程度，先提醒核对
+        floor = CASH_FLOOR.get(key)
+        told = f"cash:{key}" in state.get("alerts", {})
+        if floor and (liq < floor * CASH_CLEAR if told else liq < floor and ratio >= LIQ_WARN):
+            active[f"cash:{key}"] = ("warn", f"{name} 可取现金" + (f"低于 {fmt_usd(floor)}" if liq < floor else "仍然偏少"),
+                                     f"现在平时能取的是 {fmt_usd(liq)}，占存款 {ratio:.1%}。已经到了你定的复查线，不等于本金受损。"
+                                     "打开 Claude 核对是借款暴增、存款流出，还是钱放进了定期，再决定要不要取出。")
+
         # 2) 存款快速流出
         h = hist.setdefault(key, [])
         p1 = peak_since(h, now, 3900)
@@ -1464,6 +1476,16 @@ def evaluate_terms(res, errs, state):
             s["band"] = band   # 明显回落后再涨回来，会重新提醒；小幅晃动不重复推送
         elif share < TERM_MIN:
             s["band"] = 0
+        # 定期占比高、利率却不比 Aave 高多少：锁定风险没有换来补偿，提醒核对一次
+        apy, base = res.get(key, {}).get("apy"), res.get("aave", {}).get("apy")
+        if share < TERM_REARM:
+            s["review"] = False
+        elif (share >= TERM_REVIEW and not s.get("review") and apy is not None and base is not None
+                and apy - base < TERM_EDGE):
+            events.append(("warn", f"{name} 定期占到 {share:.0%}，利率没有明显高过 Aave",
+                           f"金库现在 {apy:.2%}，Aave {base:.2%}。已经到了你定的复查线，不等于本金受损。"
+                           "即时利率会跳动，打开 Claude 核对几天的平均利率，再决定要不要取出。", link))
+            s["review"] = True
         parts.append(f"{short_name} " + ("未接入" if not d["new"] else f"{share:.1%}（{fmt_usd(assets)}{long_txt}）"))
     return active, events, "Morpho 定期借贷：" + " · ".join(parts)
 
