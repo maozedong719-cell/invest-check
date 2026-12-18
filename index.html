@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
 <style>
-/* 布局：仪表盘。顶部总览条 → 美股恐慌（仪表 · 分项 · 历史 · 规则标尺）→ USDC 四池卡片 → 说明折叠
+/* 布局：仪表盘。顶部总览条 → 美股恐慌（仪表 · 分项 · 历史 · 规则标尺）→ USDC 池子卡片 → 说明折叠
    视觉：深海军蓝底 + 极淡坐标网格，冰蓝单一强调色，语义色只用于状态；数字一律等宽字体 */
 :root{
   --bg:#0a0d13; --panel:#10151f; --panel-2:#151b27; --inset:#0c1019;
@@ -317,14 +317,14 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
     <div>
       <div class="eyebrow">Equity panic · USDC pools</div>
       <h1>投资一键检查</h1>
-      <div class="sub">标普 500 回撤 · VIX · 恐惧与贪婪　＋　Morpho ×2 · Aave V3 · Compound V3　＋　比特币分档</div>
+      <div class="sub">标普 500 回撤 · VIX · 恐惧与贪婪　＋　Morpho ×2 · Aave V3 · Compound V3 · Sky sUSDS　＋　比特币分档</div>
     </div>
     <button class="btn" id="run"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg><span>立即检查</span></button>
   </header>
 
   <div class="overview">
     <div class="ov"><span class="ind" id="sDot"></span><span class="k">美股 · 买入档位</span><span class="t" id="sText">打开页面后会自动检查一次…</span></div>
-    <a class="ov ov-link" href="#usdc" aria-label="查看 USDC 四池详情"><span class="ind" id="uDot"></span><span class="k">USDC · 四个池子</span><span class="t" id="uText">打开页面后会自动检查一次…</span><span class="go">查看详情 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span></a>
+    <a class="ov ov-link" href="#usdc" aria-label="查看 USDC 五个池子详情"><span class="ind" id="uDot"></span><span class="k">USDC · 五个池子</span><span class="t" id="uText">打开页面后会自动检查一次…</span><span class="go">查看详情 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span></a>
     <a class="ov ov-link" href="#btc" aria-label="查看比特币分档买入"><span class="ind" id="bDot"></span><span class="k">比特币 · 买入档位</span><span class="t" id="bText">打开页面后会自动检查一次…</span><span class="go">查看详情 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span></a>
   </div>
   <div class="meta" id="oTime"></div>
@@ -398,7 +398,7 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
   <!-- ================= USDC ================= -->
   <section class="section v-usdc" id="usdc">
     <a class="back" href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg>返回总览</a>
-    <div class="sec-h"><h2>USDC 四池</h2><span class="eyebrow">Ethereum mainnet</span></div>
+    <div class="sec-h"><h2>USDC 五个池子</h2><span class="eyebrow">Ethereum mainnet</span></div>
 
     <div class="panel">
       <div class="ph"><h3>利率与风险</h3><span class="aside mono" id="usdcPrice"></span></div>
@@ -504,7 +504,7 @@ details.foot .body h4{margin:12px 0 4px;color:var(--text);font-size:13px}
       <h4>被动收入</h4>
       资产、利率都是你自己填的，只保存在这台设备的浏览器里，不会上传，也不在公开网页的代码里；电脑和手机各存各的，可以用"复制数据"和"粘贴导入"同步。实时汇率来自 open.er-api.com（每小时更新）。
       <h4>USDC</h4>
-      数据实时来自以太坊链上合约（经公共节点读取）和 Morpho 官方 API。Aave / Compound 的 APY 是链上当前利率换算的，不含奖励代币。30 天平均：Morpho 两个金库按份额价格 30 天的实际涨幅折算年化（已扣管理费，就是你实际拿到的）；Aave / Compound 用 DefiLlama 记录的每日存款利率取 30 天均值。排序和利差判断都以 30 天平均为准，"当天"只作参考。本页只看数字，查不到黑客攻击、协议公告这类新闻。TVL 的"较上次"是和这台设备上一次打开本页时比较。
+      数据实时来自以太坊链上合约（经公共节点读取）和 Morpho 官方 API。Aave / Compound 的 APY 是链上当前利率换算的，不含奖励代币。sUSDS 的当天利率是链上的储蓄利率（SSR），30 天平均用 DefiLlama 的每日记录；它的“可提流动性”是 Sky 兑换池（LitePSM）里的 USDC 存量，USDS 要靠它才能 1:1 换回 USDC，所以第三格显示兑换池占 USDS + DAI 流通量的比例，低于 25% 标高度警惕、低于 20% 标红（和盯链机器人一致）。30 天平均：Morpho 两个金库按份额价格 30 天的实际涨幅折算年化（已扣管理费，就是你实际拿到的）；Aave / Compound 用 DefiLlama 记录的每日存款利率取 30 天均值。排序和利差判断都以 30 天平均为准，"当天"只作参考。本页只看数字，查不到黑客攻击、协议公告这类新闻。TVL 的"较上次"是和这台设备上一次打开本页时比较。
     </div>
   </details>
   <details class="foot">
@@ -1012,7 +1012,7 @@ const Val = (() => {
 })();
 
 /* =====================================================================
-   二、USDC 四池
+   二、USDC 池子（Morpho ×2、Aave、Compound、Sky sUSDS）
    ===================================================================== */
 const Usdc = (() => {
   const USDC  = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
@@ -1023,18 +1023,27 @@ const Usdc = (() => {
   const GAUNTLET = '0x8c106EEDAd96553e64287A5A6839c3Cc78afA3D0';
   const STEAK    = '0xbeef088055857739C12CD3765F20b7679Def0f51';
   const STEAK_V1 = '0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB'; // Steakhouse V2 底层金库
+  // Sky 的 sUSDS：USDS 能不能 1:1 换回 USDC，全靠兑换池（LitePSM）里的 USDC
+  const SUSDS = '0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD';
+  const USDS  = '0xdC035D45d973E3EC169d2276DDab16f1e407384F';
+  const DAI   = '0x6B175474E89094C44Da98b954EedeAC495271d0F';
+  const SKY_PSM    = '0xf6e72Db5454dd049d0788e411b06CfAF16853042';
+  const SKY_POCKET = '0x37305B1cD40574E4C5Ce33f8e8306Be057fD7341'; // 兑换池实际存放 USDC 的地址
+  const USDS_FEED  = '0xfF30586cD0F29eD462364C7e81375FC0C71219b1'; // Chainlink USDS/USD
   const RPCS = ['https://ethereum-rpc.publicnode.com','https://eth.llamarpc.com','https://cloudflare-eth.com','https://1rpc.io/eth','https://eth.drpc.org'];
   const MORPHO_API = 'https://api.morpho.org/graphql';
   // 30 天平均利率：Aave / Compound 用 DefiLlama 每日存款 APY 的 30 天均值；Morpho 用份额价格 30 天实际涨幅（已扣费，最准）
-  const LLAMA_POOLS = { aave:'aa70268e-4b52-42bf-a116-608b370f9501', compound:'7da72d09-56ca-4ec5-a45f-59114353e487' };
+  const LLAMA_POOLS = { aave:'aa70268e-4b52-42bf-a116-608b370f9501', compound:'7da72d09-56ca-4ec5-a45f-59114353e487', sky:'d8c4eff5-c8a9-46fc-a888-057c4c668e72' };
   const LINKS = {
     gauntlet:'https://app.morpho.org/ethereum/vault/'+GAUNTLET+'/gauntlet-usdc-prime',
     steak:'https://app.morpho.org/ethereum/vault/'+STEAK+'/steakhouse-prime-usdc',
     aave:'https://app.aave.com/reserve-overview/?underlyingAsset=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48&marketName=proto_mainnet_v3',
-    compound:'https://app.compound.finance/markets/usdc-mainnet'
+    compound:'https://app.compound.finance/markets/usdc-mainnet',
+    sky:'https://app.sky.money/?widget=savings'
   };
   const SEL = {totalSupply:'0x18160ddd',balanceOf:'0x70a08231',totalAssets:'0x01e1d114',getReserveData:'0x35ea6a75',
-               getUtilization:'0x7eb71131',getSupplyRate:'0xd955759d',totalBorrow:'0x8285ef40',latestAnswer:'0x50d25bcd'};
+               getUtilization:'0x7eb71131',getSupplyRate:'0xd955759d',totalBorrow:'0x8285ef40',latestAnswer:'0x50d25bcd',
+               ssr:'0x03607ceb',tout:'0xfae036d5',isBlacklisted:'0xfe575a87'};
   const LV = {green:{k:'g',t:'正常',r:0},yellow:{k:'y',t:'关注',r:1},orange:{k:'o',t:'高度警惕',r:2},red:{k:'r',t:'红色警报',r:3},gray:{k:'x',t:'数据不全',r:-1}};
 
   const pad=a=>a.toLowerCase().replace('0x','').padStart(64,'0');
@@ -1107,6 +1116,30 @@ const Usdc = (() => {
       p.liquidity=Number(hexToBig(cash))/1e6;
       p.notes.push('APY 不含 COMP 奖励');
     }catch(e){p.error=e.message;log('Compound 读取失败：'+e.message);}
+    return p;
+  }
+
+  async function getSky(){
+    const p={key:'sky',name:'Sky sUSDS',version:'储蓄利率 · 主网',link:LINKS.sky,notes:[],third:'兑换池占比'};
+    try{
+      const [ssr,assets,pocket,usdsSup,daiSup,tout,frozen,px]=await Promise.all([
+        ethCall(SUSDS,SEL.ssr),ethCall(SUSDS,SEL.totalAssets),ethCall(USDC,SEL.balanceOf+pad(SKY_POCKET)),
+        ethCall(USDS,SEL.totalSupply),ethCall(DAI,SEL.totalSupply),ethCall(SKY_PSM,SEL.tout),
+        ethCall(USDC,SEL.isBlacklisted+pad(SKY_POCKET)),ethCall(USDS_FEED,SEL.latestAnswer).catch(()=>null)
+      ]);
+      p.apy=Math.pow(Number(hexToBig(ssr))/1e27,31536000)-1;
+      p.tvl=Number(hexToBig(assets))/1e18;
+      p.liquidity=Number(hexToBig(pocket))/1e6;               // 兑换池 USDC 存量
+      p.supply=(Number(hexToBig(usdsSup))+Number(hexToBig(daiSup)))/1e18;
+      p.psmShare=p.supply>0?p.liquidity/p.supply:null;
+      const t=hexToBig(tout);
+      p.halted=t===(1n<<256n)-1n; p.fee=p.halted?null:Number(t)/1e18;
+      p.frozen=hexToBig(frozen)!==0n;
+      p.usdsPrice=px?Number(hexToBig(px))/1e8:null;
+      p.notes.push(`兑换池（LitePSM）有 ${usd(p.liquidity)} USDC，USDS + DAI 流通量 ${usd(p.supply)}`);
+      p.notes.push('USDS 价格 '+(p.usdsPrice==null?'—':'$'+p.usdsPrice.toFixed(4))+' · Chainlink；USDS 换 USDC 手续费 '+(p.halted?'已暂停':pct(p.fee,2)));
+      p.notes.push('TVL 是 sUSDS 总存款（按 USDS 计）；sUSDS 不放贷，没有利用率，取款要先换回 USDS，再经兑换池换成 USDC');
+    }catch(e){p.error=e.message;log('Sky sUSDS 读取失败：'+e.message);}
     return p;
   }
 
@@ -1203,7 +1236,16 @@ const Usdc = (() => {
       else if(p.util>=0.92) up('yellow',`利用率偏高 ${pct(p.util,1)}`);
     }
     if(p.maxMarketUtil!=null&&p.maxMarketUtil>=0.99) up('yellow',`有底层市场利用率达 ${pct(p.maxMarketUtil,1)}`);
-    if(p.tvl&&p.liquidity!=null){
+    if(p.key==='sky'){
+      if(p.frozen) up('red','兑换池地址被 Circle 冻结，USDS 暂时换不回 USDC');
+      if(p.halted) up('red','兑换池暂停了 USDS 换 USDC');
+      if(p.usdsPrice!=null&&p.usdsPrice<0.995) up('red',`USDS 跌到 $${p.usdsPrice.toFixed(4)}`);
+      if(p.psmShare!=null){
+        if(p.psmShare<0.20) up('red',`兑换池只剩流通量的 ${pct(p.psmShare,0)}，趁还能 1:1 兑换先换回 USDC`);
+        else if(p.psmShare<0.25) up('orange',`兑换池只剩流通量的 ${pct(p.psmShare,0)}`);
+      }
+      if(p.fee!=null&&p.fee>0) up('yellow',`USDS 换 USDC 开始收手续费 ${pct(p.fee,2)}`);
+    }else if(p.tvl&&p.liquidity!=null){
       const r=p.liquidity/p.tvl;
       if(r<0.03) up('orange',`可即时提取流动性只有 ${pct(r,1)}`);
       else if(r<0.08) up('yellow',`可提流动性偏低（${pct(r,1)}）`);
@@ -1237,7 +1279,7 @@ const Usdc = (() => {
     if(allGray) overall='gray';
     const bad=pools.filter(p=>p.level==='red'||p.level==='orange');
     setStatus('uDot','uText', LV[overall].k, allGray?'数据全部读取失败，请检查网络后重试':
-      LV[overall].t+'：'+(bad.length?bad.map(p=>p.name).join('、')+' 需要立即关注':(overall==='yellow'?'有需要留意的指标':'四个池子数据面正常')));
+      LV[overall].t+'：'+(bad.length?bad.map(p=>p.name).join('、')+' 需要立即关注':(overall==='yellow'?'有需要留意的指标':'五个池子数据面正常'))+(()=>{const k=pools.find(p=>p.key==='sky');return k&&k.liquidity!=null?` · Sky 兑换池 ${usd(k.liquidity)} USDC（占流通量 ${pct(k.psmShare,0)}）`:''})());
     document.getElementById('usdcPrice').textContent='USDC $'+(usdcPrice==null?'—':usdcPrice.toFixed(4))+' · Chainlink';
 
     const sorted=[...pools].sort((a,b)=>(rate(b)??-1)-(rate(a)??-1));
@@ -1255,8 +1297,8 @@ const Usdc = (() => {
           <div class="abar"><i style="width:${r?Math.max(3,r/top*100).toFixed(1):0}%"></i></div></div>
         <div class="stats">
           <div><div class="k">TVL</div><div class="v">${usd(p.tvl)}${chg}</div></div>
-          <div><div class="k">可提流动性</div><div class="v">${usd(p.liquidity)}</div></div>
-          <div><div class="k">利用率</div><div class="v">${pct(p.util,1)}</div></div>
+          <div><div class="k">${p.key==='sky'?'兑换池 USDC':'可提流动性'}</div><div class="v">${usd(p.liquidity)}</div></div>
+          ${p.key==='sky'?`<div><div class="k">兑换池占比</div><div class="v">${pct(p.psmShare,0)}</div></div>`:`<div><div class="k">利用率</div><div class="v">${pct(p.util,1)}</div></div>`}
         </div>
         ${(p.issues||[]).map(x=>`<div class="issue" style="--c:${COL[LV[x.l].k]}">${esc(x.msg)}</div>`).join('')}
         ${notes.length?`<details class="more"><summary>说明 ${notes.length} 条</summary>${notes.map(n=>'<div class="note">'+esc(n)+'</div>').join('')}</details>`:''}
@@ -1284,7 +1326,7 @@ const Usdc = (() => {
       if(gap<0.005) L.push({k:'i',h:'利差不到 0.5%，扣掉以太坊 gas 费不值得调仓，<b>维持现有配置</b>。'});
       else if(gap<0.015) L.push({k:'i',h:`利差 0.5%–1.5%：资金量较大时可以考虑把一部分从 ${esc(worst.name)} 挪到 ${esc(best.name)}；Morpho 金库的利率每天都会波动，先别为一时的高点全仓搬过去。`});
       else L.push({k:'i',h:`利差超过 1.5%，可以考虑把一部分资金调到 ${esc(best.name)}。不过利率突然升高有时是流动性紧张的信号，调仓前先确认它的利用率和可提流动性正常。`});
-      L.push({k:'n',h:'稳健原则：继续分散在四个池子里，单个池子不要超过总资金的 40%。Aave 和 Compound 历史最长、规模最大，适合放“压舱石”部分。'});
+      L.push({k:'n',h:'稳健原则：继续分散在几个池子里，单个池子不要超过总资金的 40%。Aave 和 Compound 历史最长、规模最大，适合放“压舱石”部分；sUSDS 不放贷、本身没有挤兑排队，但取款要经过兑换池，看好兑换池的 USDC 存量。'});
     }
     if(overall==='green'&&!L.some(x=>x.k==='r'||x.k==='o')) L.unshift({k:'g',h:'数据面没有异常，不需要撤款。'});
     L.push({k:'n',h:'这里只看链上和接口数字，查不到黑客攻击等新闻。'});
@@ -1299,16 +1341,16 @@ const Usdc = (() => {
   async function run(){
     setStatus('uDot','uText','x','正在读取链上和 Morpho 数据…');
     try{
-      const [price,aave,comp,morpho,avg]=await Promise.all([getUsdcPrice(),getAave(),getCompound(),getMorpho(),getAvg30()]);
-      const pools=[...morpho,aave,comp];
+      const [price,aave,comp,morpho,sky,avg]=await Promise.all([getUsdcPrice(),getAave(),getCompound(),getMorpho(),getSky(),getAvg30()]);
+      const pools=[...morpho,aave,comp,sky];
       pools.forEach(p=>{ if(avg[p.key]){ p.avg30=avg[p.key].avg; p.avg30Src=avg[p.key].src; } });
       const prev=loadPrev();
       pools.forEach(p=>assess(p,prev[p.key]));
       render(pools,price);
       savePrev(pools);
-      log('USDC 四池：检查完成');
+      log('USDC 五个池子：检查完成');
     }catch(e){
-      log('USDC 四池出错：'+e.message);
+      log('USDC 池子出错：'+e.message);
       setStatus('uDot','uText','x','检查出错：'+e.message);
     }
   }
